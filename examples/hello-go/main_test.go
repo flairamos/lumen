@@ -1,0 +1,15 @@
+package main
+
+import "testing"
+
+func TestGreet(t *testing.T) {
+	if got := Greet("lumen"); got != "hello, lumen" {
+		t.Fatalf("Greet = %q", got)
+	}
+}
+
+func BenchmarkAdd(b *testing.B) {
+	for i := 0; i < b.N; i++ {
+		_ = Add(i, 1)
+	}
+}
