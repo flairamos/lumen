@@ -12,9 +12,6 @@ Lumen 是一个面向核心功能的 Go 桌面代码编辑器：没有活动栏�
 
 ![浅色主题](docs/assets/light.png)
 
-应用图标（任务栏）：
-
-![任务栏图标](docs/assets/taskbar.png)
 
 English UI（设置 → Language → English，写入 `settings.json`）：
 
