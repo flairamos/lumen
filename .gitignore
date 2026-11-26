@@ -1,0 +1,11 @@
+# build output
+*.exe
+*.exe.tmp
+
+# per-workspace user configuration written on first launch
+settings.json
+
+# local verification artefacts
+.shots/
+.scratch/
+*.log
