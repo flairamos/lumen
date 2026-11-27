@@ -248,6 +248,8 @@ type App struct {
 	gitRoot         string
 	gitBranch       string
 	gitChanges      []gitChange
+	gitLocal        []gitBranch
+	gitRemote       []gitBranch
 	gitErr          string
 	gitLoading      bool
 	gitLoaded       bool
@@ -259,6 +261,7 @@ type App struct {
 	gitSubject      widget.Editor
 	gitBody         widget.Editor
 	gitList         layout.List
+	gitBranchList   layout.List
 }
 
 // problem is one diagnostic row shown in the drawer and counted in the header.
@@ -280,6 +283,7 @@ func NewApp(opts Options) *App {
 	a.settingsList.Axis = layout.Vertical
 	a.keysList.Axis = layout.Vertical
 	a.gitList.Axis = layout.Vertical
+	a.gitBranchList.Axis = layout.Vertical
 	a.folderCh = make(chan string, 1)
 	root := strings.TrimSpace(opts.Root)
 	if root == "" && opts.Open != "" {

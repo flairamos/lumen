@@ -7,6 +7,7 @@ import (
 	"context"
 	"fmt"
 	"os/exec"
+	"sort"
 	"strings"
 	"syscall"
 	"time"
@@ -39,6 +40,52 @@ func loadGitStatus(root string) (repo bool, repoRoot, branch string, ahead, behi
 		branch = "HEAD"
 	}
 	return true, repoRoot, branch, a, be, ch, ""
+}
+
+// loadGitBranches reads local and remote branch refs for the sidebar.
+func loadGitBranches(root string) (local, remote []gitBranch) {
+	local = loadBranchRefs(root, "refs/heads", false)
+	remote = loadBranchRefs(root, "refs/remotes", true)
+	sort.SliceStable(local, func(i, j int) bool {
+		if local[i].Current != local[j].Current {
+			return local[i].Current
+		}
+		return local[i].Name < local[j].Name
+	})
+	sort.SliceStable(remote, func(i, j int) bool { return remote[i].Name < remote[j].Name })
+	return local, remote
+}
+
+func loadBranchRefs(root, prefix string, remote bool) []gitBranch {
+	out, err := runGit(root, "for-each-ref",
+		"--format=%(refname:short)%09%(HEAD)%09%(upstream:short)%09%(upstream:track)", prefix)
+	if err != nil {
+		return nil
+	}
+	var branches []gitBranch
+	for _, raw := range strings.Split(out, "\n") {
+		line := strings.TrimRight(raw, "\r")
+		if line == "" {
+			continue
+		}
+		parts := strings.Split(line, "\t")
+		if len(parts) < 4 {
+			continue
+		}
+		name := strings.TrimSpace(parts[0])
+		if name == "" || strings.HasSuffix(name, "/HEAD") {
+			continue
+		}
+		b := gitBranch{
+			Name:     name,
+			Current:  strings.TrimSpace(parts[1]) == "*",
+			Remote:   remote,
+			Upstream: strings.TrimSpace(parts[2]),
+		}
+		b.Ahead, b.Behind = parseBranchTrack(parts[3])
+		branches = append(branches, b)
+	}
+	return branches
 }
 
 // runGit is the short helper used by the status loader.

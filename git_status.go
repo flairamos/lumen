@@ -44,6 +44,16 @@ type gitChange struct {
 	Path     string
 }
 
+// gitBranch is one local or remote branch shown in the source-control sidebar.
+type gitBranch struct {
+	Name     string
+	Current  bool
+	Remote   bool
+	Upstream string
+	Ahead    int
+	Behind   int
+}
+
 func (c gitChange) Staged() bool {
 	return c.Index != ' ' && c.Index != '?'
 }
@@ -85,6 +95,8 @@ func (a *App) clearGitStatus() {
 	a.gitAhead = 0
 	a.gitBehind = 0
 	a.gitChanges = nil
+	a.gitLocal = nil
+	a.gitRemote = nil
 	a.gitErr = ""
 	a.gitLoading = false
 	a.gitLoaded = false
@@ -125,6 +137,7 @@ func (a *App) refreshGitStatus() {
 	a.gitMu.Unlock()
 	go func() {
 		repo, repoRoot, branch, ahead, behind, changes, errText := loadGitStatus(root)
+		localBranches, remoteBranches := loadGitBranches(root)
 		a.gitMu.Lock()
 		if a.root != root {
 			a.gitLoading = false
@@ -138,6 +151,8 @@ func (a *App) refreshGitStatus() {
 		a.gitAhead = ahead
 		a.gitBehind = behind
 		a.gitChanges = changes
+		a.gitLocal = localBranches
+		a.gitRemote = remoteBranches
 		a.gitErr = errText
 		a.gitLoaded = true
 		win := a.win
@@ -149,6 +164,27 @@ func (a *App) refreshGitStatus() {
 			win.Invalidate()
 		}
 	}()
+}
+
+// gitBranches returns copies of the branch lists for the sidebar.
+func (a *App) gitBranches() (local, remote []gitBranch) {
+	a.gitMu.Lock()
+	defer a.gitMu.Unlock()
+	local = append(local, a.gitLocal...)
+	remote = append(remote, a.gitRemote...)
+	return local, remote
+}
+
+// parseBranchTrack extracts ahead/behind from a for-each-ref track string such
+// as "[ahead 1, behind 2]".
+func parseBranchTrack(track string) (ahead, behind int) {
+	if i := strings.Index(track, "ahead "); i >= 0 {
+		ahead = leadingInt(track[i+6:])
+	}
+	if i := strings.Index(track, "behind "); i >= 0 {
+		behind = leadingInt(track[i+7:])
+	}
+	return ahead, behind
 }
 
 // parseGitStatus turns `git status --porcelain=v1 -b` output into a branch,

@@ -151,6 +151,13 @@ func (a *App) gitCommit(push bool) {
 	}()
 }
 
+func (a *App) gitCheckout(name string) {
+	if name == "" {
+		return
+	}
+	a.gitRun("切换分支…", "已切换到 "+name, 30*time.Second, "checkout", name)
+}
+
 func (a *App) gitFetch() {
 	a.gitRun("获取中…", "已获取远程更新", 40*time.Second, "fetch", "--all", "--prune")
 }

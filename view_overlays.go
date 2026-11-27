@@ -1046,6 +1046,11 @@ func (a *App) drawerOverlay(gtx C) D {
 	sz := gtx.Constraints.Max
 	w := sz.X - gtx.Dp(unit.Dp(24))
 	h := min(gtx.Dp(unit.Dp(320)), sz.Y-gtx.Dp(unit.Dp(180)))
+	if a.drawerTab == 1 {
+		// Source control uses a taller sheet: branches on the left, changes
+		// and the commit box on the right.
+		h = min(gtx.Dp(unit.Dp(560)), sz.Y-gtx.Dp(unit.Dp(120)))
+	}
 	x := gtx.Dp(unit.Dp(12))
 	y := sz.Y - h - gtx.Dp(unit.Dp(40))
 	tabs := []string{"问题", "源代码管理", "终端", "调试"}
