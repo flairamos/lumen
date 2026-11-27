@@ -243,14 +243,22 @@ type App struct {
 	wsInput      widget.Editor
 	terminalPane *terminalPane
 
-	gitMu      sync.Mutex
-	gitRepo    bool
-	gitRoot    string
-	gitBranch  string
-	gitChanges []gitChange
-	gitErr     string
-	gitLoading bool
-	gitLoaded  bool
+	gitMu           sync.Mutex
+	gitRepo         bool
+	gitRoot         string
+	gitBranch       string
+	gitChanges      []gitChange
+	gitErr          string
+	gitLoading      bool
+	gitLoaded       bool
+	gitAhead        int
+	gitBehind       int
+	gitBusy         bool
+	gitFeedback     string
+	gitClearPending bool
+	gitSubject      widget.Editor
+	gitBody         widget.Editor
+	gitList         layout.List
 }
 
 // problem is one diagnostic row shown in the drawer and counted in the header.
@@ -271,6 +279,7 @@ func NewApp(opts Options) *App {
 	a.searchList.Axis = layout.Vertical
 	a.settingsList.Axis = layout.Vertical
 	a.keysList.Axis = layout.Vertical
+	a.gitList.Axis = layout.Vertical
 	a.folderCh = make(chan string, 1)
 	root := strings.TrimSpace(opts.Root)
 	if root == "" && opts.Open != "" {
@@ -299,6 +308,8 @@ func NewApp(opts Options) *App {
 	}
 	a.applyTheme()
 	a.wsInput.SingleLine = true
+	a.gitSubject.SingleLine = true
+	a.gitBody.SingleLine = false
 	if a.root == "" {
 		a.status = "请选择工作区文件夹"
 	} else {

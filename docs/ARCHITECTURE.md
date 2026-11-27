@@ -41,9 +41,10 @@ terminal.go          ConPTY 终端面板（输入行、历史、滚动、配色�
 ansi.go              termScreen：SGR/CSI 最小 ANSI 解析
 quality.go           go vet / staticcheck 运行与问题解析
 workspace_state.go   最近工作区、打开/切换/关闭工作区、文件夹选择队列
-git_status.go         Git 仓库/分支/porcelain 状态解析
-git_exec_windows.go   git 子进程（隐藏控制台，6 秒超时）
-git_ui.go             源代码管理面板
+git_status.go         Git 仓库/分支/ahead-behind/porcelain 状态解析
+git_exec_windows.go   git 子进程（隐藏控制台、stderr 捕获、超时）
+git_actions.go        暂存/提交/获取/拉取/推送的异步动作
+git_ui.go             源代码管理面板（分组变更、提交框、同步按钮）
 folderpicker_windows.go Windows 原生文件夹选择器（SHBrowseForFolderW）
 hover_ui.go          LSP 悬停卡片
 folding.go           代码块折叠（Go scanner 找块、折叠显示、只读还原）
