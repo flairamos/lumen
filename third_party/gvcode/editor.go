@@ -174,6 +174,16 @@ func (e *Editor) Update(gtx layout.Context) (EditorEvent, bool) {
 	return event, ok
 }
 
+// ReleaseLayout frees the shaped layout of an editor that is no longer visible.
+// The buffer and undo history are retained, so switching back re-lays out the
+// same document without rebuilding the tab.
+func (e *Editor) ReleaseLayout() {
+	e.initBuffer()
+	e.text.ReleaseLayout()
+}
+
+// Layout the editor. It is safe to call Layout repeatedly; it only reshapes
+// when the buffer or layout parameters changed.
 func (e *Editor) Layout(gtx layout.Context, lt *text.Shaper) layout.Dimensions {
 	for {
 		_, ok := e.Update(gtx)
@@ -282,11 +292,16 @@ func (e *Editor) layout(gtx layout.Context) layout.Dimensions {
 	if e.Len() > 0 {
 		e.paintSelection(gtx, selectColor)
 		e.text.HighlightMatchingBrackets(gtx, selectColor.Op(gtx.Ops))
-		if e.wordHighlighter.IsDirty() {
-			e.wordHighlighter.HighlightAtCaret(e.colorPalette.SelectColor)
-		}
-		if e.occurrenceHighlight && e.selectionHighlighter.IsDirty() {
-			e.selectionHighlighter.HighlightSelection(e.colorPalette.SelectColor)
+		// The word/selection occurrence highlighters are gated by the same
+		// option: Lumen disables it so selecting a word highlights only the
+		// selection, not every other occurrence in the file.
+		if e.occurrenceHighlight {
+			if e.wordHighlighter.IsDirty() {
+				e.wordHighlighter.HighlightAtCaret(e.colorPalette.SelectColor)
+			}
+			if e.selectionHighlighter.IsDirty() {
+				e.selectionHighlighter.HighlightSelection(e.colorPalette.SelectColor)
+			}
 		}
 
 		e.paintText(gtx, textColor)
@@ -427,6 +442,24 @@ func (e *Editor) ConvertPos(line, col int) (runeOff int, pos f32.Point) {
 	runeOff = e.text.ConvertPos(line, col)
 	pos = e.text.RuneCoords(runeOff)
 	return
+}
+
+// RuneCoords returns the viewport-relative pixel position of a rune offset.
+// It is useful for painting inline affordances (for example an import button
+// at the end of an unresolved package name) without converting through a
+// logical line/column, so soft-wrapped paragraphs stay accurate.
+func (e *Editor) RuneCoords(runeIdx int) f32.Point {
+	e.initBuffer()
+	return e.text.RuneCoords(runeIdx)
+}
+
+// QueryPos maps a point in editor coordinates (including the gutter) to a
+// logical line, rune column and rune offset. It returns runeOff < 0 when the
+// point is outside the text area.
+func (e *Editor) QueryPos(pos image.Point) (line, col, runeOff int) {
+	e.initBuffer()
+	pos.X -= e.gutterWidth
+	return e.text.QueryPos(pos)
 }
 
 // Lines returns the total number of rendered logical lines.

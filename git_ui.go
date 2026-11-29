@@ -18,28 +18,46 @@ import (
 // gitCodeColor maps a porcelain status code to the palette's semantic colors.
 func gitCodeColor(a *App, code string) color.NRGBA {
 	switch {
+	case strings.ContainsAny(code, "U") || code == "AA" || code == "DD":
+		// Unmerged entries are the emergency state; color them before the D/A
+		// shortcuts below would hide them as an ordinary delete/add.
+		return a.ui.Warn
 	case strings.Contains(code, "D"):
 		return a.ui.Err
 	case strings.Contains(code, "A"), strings.Contains(code, "?"):
 		return a.ui.Ok
 	case strings.Contains(code, "M"), strings.Contains(code, "R"):
 		return a.ui.Accent
-	case strings.Contains(code, "U"):
-		return a.ui.Warn
 	default:
 		return a.ui.TextDim
 	}
 }
 
+// gitFeedbackColor picks a color from the message shape; gitFinish formats
+// failures as "失败: …" and in-progress labels end with an ellipsis.
+func gitFeedbackColor(a *App, msg string) color.NRGBA {
+	switch {
+	case strings.HasPrefix(msg, "失败"), strings.HasPrefix(msg, "存在未解决"),
+		strings.HasPrefix(msg, "请先"), strings.Contains(msg, "不是 Git 仓库"):
+		return a.ui.Err
+	case strings.HasPrefix(msg, "正在执行"), strings.HasSuffix(msg, "…"):
+		return a.ui.Accent
+	default:
+		return a.ui.TextFaint
+	}
+}
+
 type gitListRow struct {
-	header      bool
-	label       string
-	count       int
-	actionLabel string
-	action      func()
-	change      gitChange
-	staged      bool
-	index       int
+	header        bool
+	label         string
+	count         int
+	actionLabel   string
+	actionEnabled bool
+	action        func()
+	change        gitChange
+	staged        bool
+	conflict      bool
+	index         int
 }
 
 type gitBranchRow struct {
@@ -53,6 +71,7 @@ type gitBranchRow struct {
 func (a *App) gitOverlayView(gtx C) D {
 	a.ensureGitLoaded()
 	repo, root, branch, changes, errText := a.gitSnapshot()
+	loading := a.gitIsLoading()
 	ahead, behind, busy, feedback := a.gitMeta()
 	local, remote := a.gitBranches()
 	if a.gitTakeClearPending() {
@@ -60,25 +79,16 @@ func (a *App) gitOverlayView(gtx C) D {
 		a.gitBody.SetText("")
 	}
 	if !repo {
-		return layout.Center.Layout(gtx, func(gtx C) D {
-			return layout.Flex{Axis: layout.Vertical, Alignment: layout.Middle}.Layout(gtx,
-				layout.Rigid(func(gtx C) D {
-					d := gtx.Dp(unit.Dp(22))
-					gtx.Constraints = layout.Exact(image.Pt(d, d))
-					a.drawGitIcon(gtx, image.Pt(d, d), a.ui.TextFaint)
-					return D{Size: image.Pt(d, d)}
-				}),
-				layout.Rigid(func(gtx C) D {
-					return layout.Inset{Top: unit.Dp(8)}.Layout(gtx, a.txt("未检测到 Git 仓库", 12, a.ui.TextDim, 500).Layout)
-				}),
-				layout.Rigid(func(gtx C) D {
-					if a.root == "" {
-						return D{}
-					}
-					return layout.Inset{Top: unit.Dp(4)}.Layout(gtx, a.txt(a.root, 10.5, a.ui.TextFaint, 400).Layout)
-				}),
-			)
-		})
+		if loading {
+			// The first load is still running; claiming the workspace is clean
+			// (or missing a repository) here would be a lie.
+			return layout.Center.Layout(gtx, a.txt("正在读取 Git 状态…", 12, a.ui.TextDim, 400).Layout)
+		}
+		msg := "未检测到 Git 仓库"
+		if errText != "" {
+			msg = errText
+		}
+		return a.emptyState(gtx, "git", msg, a.root, "重新检测", a.refreshGitStatus)
 	}
 	return layout.Flex{Axis: layout.Horizontal}.Layout(gtx,
 		layout.Rigid(func(gtx C) D { return a.gitSidebar(gtx, local, remote, busy) }),
@@ -90,7 +100,7 @@ func (a *App) gitOverlayView(gtx C) D {
 			return D{Size: image.Pt(w, h)}
 		}),
 		layout.Flexed(1, func(gtx C) D {
-			return a.gitMainPanel(gtx, root, branch, ahead, behind, changes, errText, busy, feedback)
+			return a.gitMainPanel(gtx, root, branch, ahead, behind, changes, errText, busy, loading, feedback)
 		}),
 	)
 }
@@ -215,9 +225,15 @@ func (a *App) gitBranchRow(gtx C, row gitBranchRow) D {
 
 // --- changes and commit ---------------------------------------------------
 
-func (a *App) gitMainPanel(gtx C, root, branch string, ahead, behind int, changes []gitChange, errText string, busy bool, feedback string) D {
-	var staged, unstaged []gitChange
+func (a *App) gitMainPanel(gtx C, root, branch string, ahead, behind int, changes []gitChange, errText string, busy, loading bool, feedback string) D {
+	var staged, unstaged, conflicted []gitChange
 	for _, ch := range changes {
+		if ch.Conflicted() {
+			// An unmerged path belongs to its own group; counting it as staged
+			// hid broken merges and offered a commit that git would reject.
+			conflicted = append(conflicted, ch)
+			continue
+		}
 		if ch.Staged() {
 			staged = append(staged, ch)
 		}
@@ -225,8 +241,8 @@ func (a *App) gitMainPanel(gtx C, root, branch string, ahead, behind int, change
 			unstaged = append(unstaged, ch)
 		}
 	}
-	rows := a.gitRows(staged, unstaged)
-	canCommit := !busy && strings.TrimSpace(a.gitSubject.Text()) != "" && len(staged) > 0
+	rows := a.gitRows(conflicted, staged, unstaged, busy)
+	canCommit := !busy && len(conflicted) == 0 && strings.TrimSpace(a.gitSubject.Text()) != "" && len(staged) > 0
 	return layout.Flex{Axis: layout.Vertical}.Layout(gtx,
 		layout.Rigid(func(gtx C) D {
 			return layout.Inset{Left: unit.Dp(16), Right: unit.Dp(12), Top: unit.Dp(4), Bottom: unit.Dp(2)}.Layout(gtx, func(gtx C) D {
@@ -255,6 +271,12 @@ func (a *App) gitMainPanel(gtx C, root, branch string, ahead, behind int, change
 						}
 						return layout.Inset{Left: unit.Dp(8)}.Layout(gtx, a.txt(sync, 10.5, a.ui.Accent, 500).Layout)
 					}),
+					layout.Rigid(func(gtx C) D {
+						if !loading {
+							return D{}
+						}
+						return layout.Inset{Left: unit.Dp(8)}.Layout(gtx, a.txt("读取中…", 10, a.ui.TextFaint, 400).Layout)
+					}),
 					layout.Flexed(1, flexFill),
 					layout.Rigid(func(gtx C) D {
 						return a.gitSmallButton(gtx, "git.fetch", "获取", !busy, a.gitFetch)
@@ -271,35 +293,47 @@ func (a *App) gitMainPanel(gtx C, root, branch string, ahead, behind int, change
 			})
 		}),
 		layout.Rigid(func(gtx C) D {
-			msg := feedback
-			if errText != "" {
-				msg = errText
-			}
-			if msg == "" {
+			// Errors and feedback are independent: showing errText instead of
+			// feedback used to hide the result of the last action.
+			if feedback == "" && errText == "" {
 				return D{}
 			}
-			col := a.ui.TextFaint
-			if strings.HasPrefix(msg, "失败") || strings.HasPrefix(msg, "Git ") || strings.Contains(msg, "未检测到") {
-				col = a.ui.Err
-			}
-			return layout.Inset{Left: unit.Dp(20), Right: unit.Dp(12), Bottom: unit.Dp(2)}.Layout(gtx,
-				a.txt(msg, 10, col, 400).Layout)
+			return layout.Inset{Left: unit.Dp(20), Right: unit.Dp(12), Bottom: unit.Dp(2)}.Layout(gtx, func(gtx C) D {
+				return layout.Flex{Axis: layout.Vertical}.Layout(gtx,
+					layout.Rigid(func(gtx C) D {
+						if feedback == "" {
+							return D{}
+						}
+						return a.txt(feedback, 10, gitFeedbackColor(a, feedback), 400).Layout(gtx)
+					}),
+					layout.Rigid(func(gtx C) D {
+						if errText == "" {
+							return D{}
+						}
+						return a.txt(errText, 10, a.ui.Err, 400).Layout(gtx)
+					}),
+				)
+			})
 		}),
 		layout.Rigid(func(gtx C) D { return a.hline(gtx, a.ui.LineSoft) }),
 		layout.Flexed(1, func(gtx C) D {
 			if len(rows) == 0 {
-				return layout.Center.Layout(gtx, a.txt("工作区干净，可以提交了", 12, a.ui.TextFaint, 400).Layout)
+				msg := "工作区干净，可以提交了"
+				if loading {
+					msg = "正在读取 Git 状态…"
+				}
+				return layout.Center.Layout(gtx, a.txt(msg, 12, a.ui.TextFaint, 400).Layout)
 			}
 			return a.gitList.Layout(gtx, len(rows), func(gtx C, i int) D {
-				return a.gitListRow(gtx, rows[i], root)
+				return a.gitListRow(gtx, rows[i], root, busy)
 			})
 		}),
 		layout.Rigid(func(gtx C) D { return a.hline(gtx, a.ui.LineSoft) }),
-		layout.Rigid(func(gtx C) D { return a.gitCommitBox(gtx, staged, busy, canCommit) }),
+		layout.Rigid(func(gtx C) D { return a.gitCommitBox(gtx, staged, len(conflicted), busy, canCommit) }),
 	)
 }
 
-func (a *App) gitCommitBox(gtx C, staged []gitChange, busy, canCommit bool) D {
+func (a *App) gitCommitBox(gtx C, staged []gitChange, conflicts int, busy, canCommit bool) D {
 	return layout.Inset{Left: unit.Dp(16), Right: unit.Dp(16), Top: unit.Dp(5), Bottom: unit.Dp(8)}.Layout(gtx, func(gtx C) D {
 		return layout.Flex{Axis: layout.Vertical}.Layout(gtx,
 			layout.Rigid(func(gtx C) D {
@@ -315,15 +349,17 @@ func (a *App) gitCommitBox(gtx C, staged []gitChange, busy, canCommit bool) D {
 					}),
 					layout.Rigid(func(gtx C) D { return D{Size: image.Pt(gtx.Dp(8), 0)} }),
 					layout.Rigid(func(gtx C) D {
-						return a.gitActionButton(gtx, "git.commitPush", "提交并推送", false, canCommit && !busy,
+						return a.gitActionButton(gtx, "git.commitPush", "提交并推送", false, canCommit,
 							func() { a.gitCommit(true) })
 					}),
 					layout.Flexed(1, flexFill),
 					layout.Rigid(func(gtx C) D {
-						if busy {
+						switch {
+						case busy:
 							return a.txt("执行中…", 10.5, a.ui.Accent, 500).Layout(gtx)
-						}
-						if len(staged) > 0 {
+						case conflicts > 0:
+							return a.txt("存在未解决的冲突", 10.5, a.ui.Warn, 500).Layout(gtx)
+						case len(staged) > 0:
 							return a.txt(fmt.Sprintf("%d 个已暂存", len(staged)), 10.5, a.ui.TextFaint, 400).Layout(gtx)
 						}
 						return D{}
@@ -334,12 +370,20 @@ func (a *App) gitCommitBox(gtx C, staged []gitChange, busy, canCommit bool) D {
 	})
 }
 
-func (a *App) gitRows(staged, unstaged []gitChange) []gitListRow {
-	rows := make([]gitListRow, 0, len(staged)+len(unstaged)+2)
+func (a *App) gitRows(conflicted, staged, unstaged []gitChange, busy bool) []gitListRow {
+	rows := make([]gitListRow, 0, len(conflicted)+len(staged)+len(unstaged)+3)
+	if len(conflicted) > 0 {
+		// No "stage all" here: `git add -A` would silently mark the conflicts as
+		// resolved and let a broken merge be committed.
+		rows = append(rows, gitListRow{header: true, label: "冲突", count: len(conflicted)})
+		for _, ch := range conflicted {
+			rows = append(rows, gitListRow{change: ch, conflict: true})
+		}
+	}
 	if len(staged) > 0 {
 		rows = append(rows, gitListRow{
 			header: true, label: "已暂存", count: len(staged),
-			actionLabel: "全部取消", action: func() { a.gitStageAll(false) },
+			actionLabel: "全部取消", actionEnabled: !busy && len(conflicted) == 0, action: func() { a.gitStageAll(false) },
 		})
 		for _, ch := range staged {
 			rows = append(rows, gitListRow{change: ch, staged: true})
@@ -348,7 +392,7 @@ func (a *App) gitRows(staged, unstaged []gitChange) []gitListRow {
 	if len(unstaged) > 0 {
 		rows = append(rows, gitListRow{
 			header: true, label: "更改", count: len(unstaged),
-			actionLabel: "全部暂存", action: func() { a.gitStageAll(true) },
+			actionLabel: "全部暂存", actionEnabled: !busy && len(conflicted) == 0, action: func() { a.gitStageAll(true) },
 		})
 		for _, ch := range unstaged {
 			rows = append(rows, gitListRow{change: ch})
@@ -360,7 +404,7 @@ func (a *App) gitRows(staged, unstaged []gitChange) []gitListRow {
 	return rows
 }
 
-func (a *App) gitListRow(gtx C, row gitListRow, repoRoot string) D {
+func (a *App) gitListRow(gtx C, row gitListRow, repoRoot string, busy bool) D {
 	rowH := gtx.Dp(unit.Dp(26))
 	if row.header {
 		rowH = gtx.Dp(unit.Dp(24))
@@ -374,7 +418,10 @@ func (a *App) gitListRow(gtx C, row gitListRow, repoRoot string) D {
 				layout.Rigid(a.txt(itoa(row.count), 10, a.ui.TextFaint, 400).Layout),
 				layout.Flexed(1, flexFill),
 				layout.Rigid(func(gtx C) D {
-					return a.gitSmallButton(gtx, fmt.Sprintf("git.section.%d", row.index), row.actionLabel, true, row.action)
+					if row.actionLabel == "" {
+						return D{}
+					}
+					return a.gitSmallButton(gtx, fmt.Sprintf("git.section.%d", row.index), row.actionLabel, row.actionEnabled, row.action)
 				}),
 			)
 		})
@@ -399,13 +446,24 @@ func (a *App) gitListRow(gtx C, row gitListRow, repoRoot string) D {
 				}),
 				layout.Rigid(func(gtx C) D { return D{Size: image.Pt(gtx.Dp(5), 0)} }),
 				layout.Flexed(1, func(gtx C) D {
-					return a.txt(ch.Path, 11, a.ui.TextDim, 400).Layout(gtx)
+					return a.txt(ch.DisplayPath(), 11, a.ui.TextDim, 400).Layout(gtx)
 				}),
 				layout.Rigid(func(gtx C) D {
-					if row.staged {
-						return a.gitSmallButton(gtx, fmt.Sprintf("git.unstage.%d", row.index), "−", true, func() { a.gitStage(ch.Path, false) })
+					return a.gitSmallButton(gtx, fmt.Sprintf("git.diff.%d", row.index), "≡", !busy,
+						func() { a.openGitDiffFrom(ch.Path, ch.OrigPath, row.staged) })
+				}),
+				layout.Rigid(func(gtx C) D {
+					if row.conflict {
+						// Resolving a conflict is a content decision; the user
+						// resolves it in the editor, not with a one-click stage.
+						return D{}
 					}
-					return a.gitSmallButton(gtx, fmt.Sprintf("git.stage.%d", row.index), "+", true, func() { a.gitStage(ch.Path, true) })
+					if row.staged {
+						return a.gitSmallButton(gtx, fmt.Sprintf("git.unstage.%d", row.index), "−", !busy,
+							func() { a.gitStage(ch.Path, ch.OrigPath, false) })
+					}
+					return a.gitSmallButton(gtx, fmt.Sprintf("git.stage.%d", row.index), "+", !busy,
+						func() { a.gitStage(ch.Path, "", true) })
 				}),
 			)
 		})

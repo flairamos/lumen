@@ -99,7 +99,11 @@ func (a *App) header(gtx C) D {
 						})
 					}), layout.Rigid(func(gtx C) D { return D{Size: image.Pt(gtx.Dp(4), 0)} }),
 					layout.Rigid(func(gtx C) D {
-						return a.iconChip(gtx, &a.clkGit, a.drawGitIcon, func() { a.showDrawer = true; a.drawerTab = 1 }, a.ui.TextFaint)
+						return a.iconChip(gtx, &a.clkGit, a.drawGitIcon, func() {
+							a.showDrawer = true
+							a.drawerTab = 1
+							a.gitRequestRefresh()
+						}, a.ui.TextFaint)
 					}),
 					layout.Rigid(func(gtx C) D { return D{Size: image.Pt(gtx.Dp(4), 0)} }),
 					layout.Rigid(func(gtx C) D {
@@ -135,9 +139,9 @@ func (a *App) brandButton(gtx C) D {
 			fillRRect(gtx, image.Rect(0, 0, sz, sz), a.ui.AccentSoft, float32(gtx.Dp(unit.Dp(10))))
 		}
 		return layout.Center.Layout(gtx, func(gtx C) D {
-			d := gtx.Dp(unit.Dp(18))
+			d := gtx.Dp(unit.Dp(21))
 			gtx.Constraints = layout.Exact(image.Pt(d, d))
-			a.drawDiamond(gtx, image.Pt(d, d), a.ui.Accent)
+			a.drawLogomark(gtx, image.Pt(d, d))
 			return D{Size: image.Pt(d, d)}
 		})
 	})
@@ -258,7 +262,9 @@ func (a *App) beam(gtx C) D {
 	})
 }
 
-// tabBar is the 38dp pill row.
+// tabBar is the 38dp pill row. Tabs scroll horizontally when they no longer
+// fit; the previous Row of Rigid children simply overflowed the window and
+// pushed every later tab (and the drag area) off-screen.
 func (a *App) tabBar(gtx C) D {
 	ww := gtx.Constraints.Max.X
 	h := gtx.Dp(unit.Dp(38))
@@ -266,11 +272,19 @@ func (a *App) tabBar(gtx C) D {
 	fillMax(gtx, a.ui.Surface)
 	paint.FillShape(gtx.Ops, a.ui.LineSoft, clip.Rect{Min: image.Pt(0, h-1), Max: image.Pt(ww, h)}.Op())
 	return layout.Inset{Left: unit.Dp(12), Right: unit.Dp(12)}.Layout(gtx, func(gtx C) D {
+		gtx.Constraints.Min.Y = h
 		return layout.Flex{Axis: layout.Horizontal, Alignment: layout.Middle}.Layout(gtx,
-			layout.Rigid(func(gtx C) D {
-				return layout.Flex{Axis: layout.Horizontal, Alignment: layout.Middle}.Layout(gtx, a.tabChildren()...)
+			layout.Flexed(1, func(gtx C) D {
+				if len(a.tabs) == 0 {
+					return a.dragArea(gtx)
+				}
+				gtx.Constraints.Min.Y = h
+				return a.tabList.Layout(gtx, len(a.tabs), func(gtx C, i int) D {
+					return layout.Inset{Right: unit.Dp(6)}.Layout(gtx, func(gtx C) D {
+						return a.tabPill(gtx, i, a.tabs[i], i == a.active)
+					})
+				})
 			}),
-			layout.Flexed(1, a.dragArea),
 			layout.Rigid(func(gtx C) D {
 				crumb := ""
 				if tab := a.activeTab(); tab != nil {
@@ -283,30 +297,16 @@ func (a *App) tabBar(gtx C) D {
 				if crumb == "" {
 					return D{Size: image.Pt(0, 0)}
 				}
-				return a.txt(crumb, 11, a.ui.TextFaint, 400).Layout(gtx)
+				return layout.Inset{Left: unit.Dp(12)}.Layout(gtx, a.txt(crumb, 11, a.ui.TextFaint, 400).Layout)
 			}),
 		)
 	})
 }
 
-func (a *App) tabChildren() []layout.FlexChild {
-	children := make([]layout.FlexChild, 0, len(a.tabs)*2+1)
-	for i, t := range a.tabs {
-		idx, tab := i, t
-		if i > 0 {
-			children = append(children, layout.Rigid(func(gtx C) D { return D{Size: image.Pt(gtx.Dp(6), 0)} }))
-		}
-		children = append(children, layout.Rigid(func(gtx C) D { return a.tabPill(gtx, idx, tab, idx == a.active) }))
-	}
-	return children
-}
-
 func (a *App) tabPill(gtx C, idx int, tab *Tab, active bool) D {
 	openClk, closeClk := a.ensureTabMaps(tab)
 	return clickable(gtx, openClk, pointer.CursorPointer, func(gtx C) D {
-		if clickedState(openClk) {
-			a.active = idx
-		}
+		closed := false
 		macro := op.Record(gtx.Ops)
 		inner := layout.Inset{Left: unit.Dp(11), Right: unit.Dp(6)}.Layout(gtx, func(gtx C) D {
 			return layout.Flex{Axis: layout.Horizontal, Alignment: layout.Middle}.Layout(gtx,
@@ -321,12 +321,19 @@ func (a *App) tabPill(gtx C, idx int, tab *Tab, active bool) D {
 				layout.Rigid(func(gtx C) D {
 					l := a.txt(tab.Name(), 12, tabColor(a.ui, active), 400)
 					l.MaxLines = 1
+					// Cap long file names so one file cannot occupy the strip.
+					if max := gtx.Dp(unit.Dp(180)); gtx.Constraints.Max.X > max {
+						gtx.Constraints.Max.X = max
+					}
 					return l.Layout(gtx)
 				}),
 				layout.Rigid(func(gtx C) D { return D{Size: image.Pt(gtx.Dp(6), 0)} }),
 				layout.Rigid(func(gtx C) D {
 					return clickable(gtx, closeClk, pointer.CursorPointer, func(gtx C) D {
 						if clickedState(closeClk) {
+							// clickedState is cleared when the inner clickable
+							// returns, so record the close for the outer handler.
+							closed = true
 							a.closeTab(idx)
 						}
 						return layout.Inset{Left: unit.Dp(2), Right: unit.Dp(2)}.Layout(gtx, func(gtx C) D {
@@ -337,6 +344,18 @@ func (a *App) tabPill(gtx C, idx int, tab *Tab, active bool) D {
 			)
 		})
 		call := macro.Stop()
+		// Activate only when the close button was not the target: clicking ×
+		// must not also select the tab (and a stale index could blank the editor
+		// after the tab list shrank).
+		if clickedState(openClk) && !closed {
+			a.active = idx
+			if tab.Large != nil {
+				a.focusTag = &tab.Large.keyTag
+			} else {
+				a.focusTag = tab.Editor
+			}
+			a.tabList.ScrollTo(idx)
+		}
 		hh := gtx.Dp(unit.Dp(26))
 		sz := image.Pt(inner.Size.X, hh)
 		bg := color.NRGBA{}

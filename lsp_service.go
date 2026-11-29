@@ -4,19 +4,31 @@ package main
 //
 // It owns the gopls process and turns the low-level LSP client into the
 // operations the editor needs (open/change/save/close documents, diagnostics,
-// hover, definition, completion and formatting) while keeping the
+// hover, definition, completion, formatting, rename, references, code actions
+// and document symbols) while keeping the
 // language-server lifecycle separate from the UI state. The service never
 // mutates App: diagnostics updates are delivered to the UI through the callback
 // installed with SetOnDiagnostics, and the UI decides how to apply them.
 //
+// # Readiness
+//
+// A document notification (didOpen/didChange/didSave/didClose) is only valid
+// after the initialize/initialized handshake. The service therefore tracks an
+// explicit state and queues document notifications that arrive while gopls is
+// still starting; markReady flushes them in order once "initialized" has been
+// sent. A document is never marked open before its didOpen has actually been
+// written to the server, so a later didChange can no longer refer to a
+// document the server has never seen.
+//
 // # Concurrency
 //
 // A *lspService is safe for concurrent use. One mutex guards the client
-// pointer, the status string, the diagnostics callback and the per-document
-// mirror (version plus last synced text). Document notifications are written
-// while that mutex is held, so concurrent OpenFile/ChangeFile/CloseFile calls
-// cannot reorder version numbers. The underlying lsp.Client is itself safe for
-// concurrent use by multiple goroutines.
+// pointer, the lifecycle state, the status string, the diagnostics callback,
+// the per-document mirror (version plus last synced text) and the queue of
+// document notifications waiting for initialization. Document notifications are
+// written while that mutex is held, so concurrent OpenFile/ChangeFile/CloseFile
+// calls cannot reorder version numbers. The underlying lsp.Client is itself
+// safe for concurrent use by multiple goroutines.
 //
 // Hover, Definition, Completion and Format never touch the gvcode editors:
 // they translate rune columns to UTF-16 columns using the text last passed to
@@ -24,9 +36,12 @@ package main
 // diagnostics callback, by contrast, runs on the LSP client's read-loop
 // goroutine: it must not block, and it must not call Start or Stop.
 //
-// Start, Stop and newLSPService read App fields (root and settings), so they
-// must be called on the goroutine that owns the App; the request methods only
-// read the immutable workspace root and are otherwise safe anywhere.
+// Start, StartAsync, Stop and StopAsync read nothing from the App on a
+// background goroutine: Start/StartAsync snapshots the workspace root and the
+// configured gopls path on the caller's goroutine before any work is handed
+// off. Start/Stop block until the handshake/shutdown completes;
+// StartAsync/StopAsync return immediately and report through a channel, which
+// is what the frame loop must use when switching or closing a workspace.
 //
 // # Closing
 //
@@ -41,11 +56,12 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	"os/exec"
 	"path/filepath"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
+	"unicode/utf8"
 
 	"lumen/internal/lsp"
 )
@@ -72,10 +88,52 @@ var (
 	// errLSPServiceStopped is returned by request methods before Start and after
 	// Stop.
 	errLSPServiceStopped = errors.New("lsp_service: gopls 未启动")
+	// errLSPServiceStarting is returned by request methods while the initialize
+	// handshake is still running. Requests are refused rather than queued: a
+	// hover/completion answer for a buffer the server has not opened yet would
+	// be wrong, and waiting for readiness on the UI goroutine is exactly the
+	// freeze this state exists to avoid.
+	errLSPServiceStarting = errors.New("lsp_service: gopls 正在启动")
 	// errLSPDocumentClosed is returned when a document was not announced to
 	// gopls with OpenFile before an operation that requires it.
 	errLSPDocumentClosed = errors.New("lsp_service: 文档未打开")
 )
+
+// lspState is the coarse lifecycle state of an lspService.
+//
+// It is separate from the human readable Status string because a failed start
+// embeds the error and a stopped service keeps the status from before Stop.
+type lspState int
+
+const (
+	lspStateNotStarted lspState = iota
+	lspStateStarting
+	lspStateReady
+	lspStateStopped
+	lspStateFailed
+)
+
+// docNotificationKind is the kind of a document notification waiting for the
+// initialize handshake to finish.
+type docNotificationKind int
+
+const (
+	docNotifyOpen docNotificationKind = iota
+	docNotifyChange
+	docNotifyClose
+)
+
+// pendingDocument is one document notification queued before gopls is ready.
+//
+// Notifications are coalesced per document: only the newest text matters, and
+// a close before the first flush cancels the queued open entirely.
+type pendingDocument struct {
+	kind docNotificationKind
+	path string
+	text string
+	// save requests a didSave after the open/change in the same flush.
+	save bool
+}
 
 // lspDocument mirrors one text document as last synchronised with gopls.
 //
@@ -90,18 +148,33 @@ type lspDocument struct {
 
 // lspService owns the gopls process and adapts lsp.Client to the editor.
 //
-// Create it with newLSPService, start it with Start and release it with Stop.
-// The zero value is not usable.
+// Create it with newLSPService, start it with Start or StartAsync and release
+// it with Stop or StopAsync. The zero value is not usable.
 type lspService struct {
 	app *App
 
 	mu     sync.Mutex
 	client *lsp.Client
+	state  lspState
 	status string
 	// docs maps a document URI (see uriForPath) to its synchronised state.
 	docs map[string]*lspDocument
-	// onDiag is the UI callback forwarded on every publishDiagnostics.
-	onDiag func(uri string)
+	// pending holds document notifications received before the handshake
+	// finished; pendingOrder preserves their arrival order for the flush.
+	pending      map[string]*pendingDocument
+	pendingOrder []string
+	// startCh is the result channel of an in-flight StartAsync, so concurrent
+	// callers share one startup instead of launching a second gopls.
+	startCh chan error
+	// stopEpoch counts Stop/StopAsync calls. A startup that began before a Stop
+	// must not attach its client afterwards, otherwise stopping a workspace
+	// while gopls was still starting would silently resurrect the service.
+	stopEpoch int
+	// onDiag is the UI callback forwarded on every publishDiagnostics. It is
+	// stored atomically and invoked without the service lock: the client calls
+	// it synchronously from OpenFile/ChangeFile while the service holds mu, so a
+	// locking callback would self-deadlock.
+	onDiag atomic.Pointer[func(uri string)]
 }
 
 // newLSPService returns a service bound to a; it does not start gopls. Call
@@ -109,14 +182,16 @@ type lspService struct {
 // and the status still works.
 func newLSPService(a *App) *lspService {
 	return &lspService{
-		app:    a,
-		status: lspStatusNotStarted,
-		docs:   make(map[string]*lspDocument),
+		app:     a,
+		state:   lspStateNotStarted,
+		status:  lspStatusNotStarted,
+		docs:    make(map[string]*lspDocument),
+		pending: make(map[string]*pendingDocument),
 	}
 }
 
 // Start launches gopls, performs the LSP initialize handshake and reports
-// readiness through Status.
+// readiness through Status/Ready.
 //
 // The executable is settings.GoplsPath when set, otherwise "gopls" resolved on
 // PATH. gopls runs with the workspace root as its working directory and is
@@ -127,11 +202,70 @@ func newLSPService(a *App) *lspService {
 // controlled by Stop rather than by ctx: if ctx is cancelled during the
 // handshake the partially started server is closed and the error is returned.
 //
-// Start returns an error when gopls cannot be found, does not start, or refuses
+// Start blocks until the handshake finished; use StartAsync from the frame loop.
+// It returns an error when gopls cannot be found, does not start, or refuses
 // the handshake; Status then contains a "gopls: 启动失败: …" message including a
 // tail of gopls's stderr when available. Start may be retried after a failure
 // or after Stop.
 func (s *lspService) Start(ctx context.Context) error {
+	// The App fields are read on the caller's goroutine: StartAsync hands the
+	// snapshot to a worker, and the root/settings are only safe to touch where
+	// the App lives.
+	root, configured := "", ""
+	if s.app != nil {
+		root = s.app.root
+		configured = s.app.settings.GoplsPath
+	}
+	return s.start(ctx, root, configured)
+}
+
+// StartAsync starts gopls on a background goroutine without blocking the
+// caller (the frame loop must never wait for gopls to initialize).
+//
+// It returns a buffered channel that receives the Start result exactly once and
+// is then closed; a caller that does not care about the result may ignore it.
+// Concurrent calls share one startup: while a start is in flight every call
+// returns the same channel. Calling it on a ready service returns an
+// already-completed channel.
+func (s *lspService) StartAsync(ctx context.Context) <-chan error {
+	root, configured := "", ""
+	if s.app != nil {
+		root = s.app.root
+		configured = s.app.settings.GoplsPath
+	}
+
+	s.mu.Lock()
+	if s.startCh != nil {
+		ch := s.startCh
+		s.mu.Unlock()
+		return ch
+	}
+	if s.client != nil && s.state == lspStateReady {
+		ch := make(chan error, 1)
+		ch <- nil
+		close(ch)
+		s.mu.Unlock()
+		return ch
+	}
+	ch := make(chan error, 1)
+	s.startCh = ch
+	s.mu.Unlock()
+
+	go func() {
+		err := s.start(ctx, root, configured)
+		s.mu.Lock()
+		if s.startCh == ch {
+			s.startCh = nil
+		}
+		s.mu.Unlock()
+		ch <- err
+		close(ch)
+	}()
+	return ch
+}
+
+// start is Start with the App snapshot already taken.
+func (s *lspService) start(ctx context.Context, root, configured string) error {
 	if ctx == nil {
 		ctx = context.Background()
 	}
@@ -139,28 +273,25 @@ func (s *lspService) Start(ctx context.Context) error {
 		return err
 	}
 
-	root, configured := "", ""
-	if s.app != nil {
-		root = s.app.root
-		configured = s.app.settings.GoplsPath
-	}
 	path, err := resolveGoplsPath(configured)
 	if err != nil {
-		s.setStatus(lspStatusFailedPrefix + err.Error())
+		s.setStatus(lspStateFailed, lspStatusFailedPrefix+err.Error())
 		return err
 	}
 
 	s.mu.Lock()
-	if s.client != nil {
+	if s.client != nil || s.state == lspStateStarting {
 		s.mu.Unlock()
 		return errors.New("lsp_service: gopls 已在运行")
 	}
+	epoch := s.stopEpoch
+	s.state = lspStateStarting
 	s.status = lspStatusStarting
 	s.mu.Unlock()
 
 	client, err := lsp.Start([]string{path}, root)
 	if err != nil {
-		s.setStatus(lspStatusFailedPrefix + err.Error())
+		s.setStatus(lspStateFailed, lspStatusFailedPrefix+err.Error())
 		return err
 	}
 	// Install the forwarding callback before the handshake so diagnostics
@@ -169,44 +300,102 @@ func (s *lspService) Start(ctx context.Context) error {
 	client.SetOnDiagnostics(s.dispatchDiagnostics)
 
 	// Publish the client before the handshake so Stop can always shut down a
-	// partially started server.
-	s.mu.Lock()
-	s.client = client
-	s.mu.Unlock()
+	// partially started server. Document notifications that arrive from now on
+	// are queued until markReady flushes them. A Stop that happened while the
+	// process was being launched invalidates this start.
+	if !s.attachClient(client, epoch) {
+		_ = client.Close()
+		s.finishCancelledStart()
+		return fmt.Errorf("lsp_service: 启动已取消: %w", lsp.ErrClosed)
+	}
 
 	_, err = client.Initialize(ctx, root)
 	if err == nil {
 		err = client.Initialized(ctx)
 	}
 	if err == nil {
-		s.mu.Lock()
-		if s.client == client {
-			s.status = lspStatusReady
-			s.mu.Unlock()
-			return nil
-		}
-		s.mu.Unlock()
+		err = s.markReady(client)
+	}
+	if err != nil {
+		return s.abortStart(client, err)
+	}
+	return nil
+}
+
+// attachClient publishes a client whose handshake has not completed yet.
+//
+// It resets the document mirror and the notification queue: they describe the
+// previous gopls process, which is gone. epoch is the stopEpoch observed when
+// the start began; when a Stop has happened since, the client is rejected so a
+// workspace that was closed cannot come back to life.
+func (s *lspService) attachClient(client *lsp.Client, epoch int) bool {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.stopEpoch != epoch {
+		return false
+	}
+	s.client = client
+	s.state = lspStateStarting
+	s.status = lspStatusStarting
+	s.docs = make(map[string]*lspDocument)
+	s.pending = make(map[string]*pendingDocument)
+	s.pendingOrder = nil
+	return true
+}
+
+// finishCancelledStart records that a start which a Stop invalidated never
+// published a client. It only touches the state while no newer start has
+// already taken over, so it cannot clobber a following StartAsync.
+func (s *lspService) finishCancelledStart() {
+	s.mu.Lock()
+	if s.client == nil && s.state == lspStateStarting {
+		s.state = lspStateStopped
+		s.status = lspStatusStopped
+	}
+	s.mu.Unlock()
+}
+
+// markReady flushes the document notifications queued while gopls was starting
+// and only then reports readiness. A flush failure aborts the startup: leaving
+// the service "ready" after a failed didOpen would silently desynchronise every
+// later didChange.
+func (s *lspService) markReady(client *lsp.Client) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.client != client {
 		// A concurrent Stop won the race to the client; treat it as an aborted
 		// startup.
-		err = lsp.ErrClosed
+		return lsp.ErrClosed
 	}
+	if err := s.flushPendingLocked(client); err != nil {
+		return err
+	}
+	s.state = lspStateReady
+	s.status = lspStatusReady
+	return nil
+}
 
-	// Startup failed: discard the client, forget documents and surface the
-	// captured stderr tail for diagnosis.
-	_ = client.Close()
+// abortStart discards a client whose startup failed, forgets all documents and
+// surfaces the captured stderr tail for diagnosis.
+func (s *lspService) abortStart(client *lsp.Client, cause error) error {
 	stderr := lspStderrTail(client.Stderr())
+	_ = client.Close()
+
 	s.mu.Lock()
 	if s.client == client {
 		s.client = nil
+		status := lspStatusFailedPrefix + cause.Error()
+		if stderr != "" {
+			status += "（gopls stderr: " + stderr + "）"
+		}
+		s.state = lspStateFailed
+		s.status = status
 	}
 	s.docs = make(map[string]*lspDocument)
-	status := lspStatusFailedPrefix + err.Error()
-	if stderr != "" {
-		status += "（gopls stderr: " + stderr + "）"
-	}
-	s.status = status
+	s.pending = make(map[string]*pendingDocument)
+	s.pendingOrder = nil
 	s.mu.Unlock()
-	return fmt.Errorf("lsp_service: 启动 gopls 失败: %w", err)
+	return fmt.Errorf("lsp_service: 启动 gopls 失败: %w", cause)
 }
 
 // Stop shuts the service down: it sends the LSP shutdown/exit handshake (best
@@ -215,22 +404,65 @@ func (s *lspService) Start(ctx context.Context) error {
 // Stop is idempotent and safe to call at any time; calling it before Start is a
 // no-op that leaves the "未启动" status untouched. After Stop all open documents
 // are forgotten and request methods return errLSPServiceStopped until a
-// successful Start.
+// successful Start. Stop blocks until gopls exited; use StopAsync from the
+// frame loop.
 func (s *lspService) Stop() error {
-	s.mu.Lock()
-	client := s.client
-	s.client = nil
-	s.docs = make(map[string]*lspDocument)
-	if client != nil {
-		s.status = lspStatusStopped
-	}
-	s.mu.Unlock()
+	client := s.detachClient()
 	if client == nil {
 		return nil
 	}
+	return s.shutdownClient(client)
+}
 
-	// A crashed server legitimately fails the shutdown handshake, so only the
-	// final Close result is reported; Close is what actually kills the process.
+// StopAsync shuts the service down without blocking the caller.
+//
+// The service is marked stopped immediately, so request methods fail fast and
+// the UI can forget the workspace while gopls is still exiting; the shutdown
+// handshake and process teardown run on a background goroutine. The returned
+// channel receives the Close result once and is then closed.
+func (s *lspService) StopAsync() <-chan error {
+	client := s.detachClient()
+	ch := make(chan error, 1)
+	if client == nil {
+		ch <- nil
+		close(ch)
+		return ch
+	}
+	go func() {
+		ch <- s.shutdownClient(client)
+		close(ch)
+	}()
+	return ch
+}
+
+// detachClient removes the live client and marks the service stopped. It
+// returns the client the caller must shut down, or nil when nothing was
+// running.
+func (s *lspService) detachClient() *lsp.Client {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	client := s.client
+	s.client = nil
+	// Invalidate any startup that is still running: it must not attach a new
+	// client after this stop returned.
+	s.stopEpoch++
+	s.docs = make(map[string]*lspDocument)
+	s.pending = make(map[string]*pendingDocument)
+	s.pendingOrder = nil
+	// A stop during the handshake must end in the stopped state even though no
+	// client was published yet, otherwise the status bar would keep showing
+	// "启动中…" for a start that was cancelled.
+	if client != nil || s.state == lspStateStarting {
+		s.state = lspStateStopped
+		s.status = lspStatusStopped
+	}
+	return client
+}
+
+// shutdownClient performs the graceful shutdown handshake and closes the
+// client. A crashed server legitimately fails the handshake, so only the final
+// Close result is reported; Close is what actually kills the process.
+func (s *lspService) shutdownClient(client *lsp.Client) error {
 	shutdownCtx, cancel := context.WithTimeout(context.Background(), lspShutdownGrace)
 	defer cancel()
 	_ = client.Shutdown(shutdownCtx)
@@ -242,6 +474,10 @@ func (s *lspService) Stop() error {
 // Calling OpenFile for a document that is already open is treated as a reload:
 // a full-text didChange is sent instead of a second didOpen, keeping the
 // protocol valid and the version monotonic.
+//
+// While gopls is still initializing the notification is queued and flushed once
+// the handshake completes; the document is not marked open before its didOpen
+// has actually been written.
 func (s *lspService) OpenFile(path, text string) error {
 	uri := s.uriForPath(path)
 	if uri == "" {
@@ -254,6 +490,16 @@ func (s *lspService) OpenFile(path, text string) error {
 	if client == nil {
 		return errLSPServiceStopped
 	}
+	if s.state != lspStateReady {
+		s.queueOpenLocked(uri, path, text)
+		return nil
+	}
+	return s.openFileLocked(client, uri, path, text)
+}
+
+// openFileLocked sends didOpen (or didChange for an already open document) and
+// records the synchronised state only after the notification was written.
+func (s *lspService) openFileLocked(client *lsp.Client, uri, path, text string) error {
 	doc := s.docs[uri]
 	if doc == nil {
 		doc = &lspDocument{}
@@ -273,9 +519,76 @@ func (s *lspService) OpenFile(path, text string) error {
 	return nil
 }
 
-// ChangeFile sends the full document text as a textDocument/didChange
-// notification and increments the document version. The document must have been
-// opened with OpenFile first.
+// queueOpenLocked queues (or updates) the didOpen for a document while gopls
+// is initializing. A queued change is folded into the open: the flush sends the
+// newest text once.
+func (s *lspService) queueOpenLocked(uri, path, text string) {
+	if p := s.pending[uri]; p != nil {
+		p.kind = docNotifyOpen
+		p.path, p.text = path, text
+		return
+	}
+	if s.pending == nil {
+		s.pending = make(map[string]*pendingDocument)
+	}
+	s.pending[uri] = &pendingDocument{kind: docNotifyOpen, path: path, text: text}
+	s.pendingOrder = append(s.pendingOrder, uri)
+}
+
+// flushPendingLocked applies every queued document notification in arrival
+// order. Everything is sent under the service lock so versions stay ordered.
+func (s *lspService) flushPendingLocked(client *lsp.Client) error {
+	order, pending := s.pendingOrder, s.pending
+	s.pending = make(map[string]*pendingDocument)
+	s.pendingOrder = nil
+	for _, uri := range order {
+		p := pending[uri]
+		if p == nil {
+			continue
+		}
+		if err := s.applyPendingLocked(client, uri, p); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// applyPendingLocked writes one queued notification and updates the mirror.
+func (s *lspService) applyPendingLocked(client *lsp.Client, uri string, p *pendingDocument) error {
+	if p.kind == docNotifyClose {
+		return nil
+	}
+	doc := s.docs[uri]
+	if doc == nil {
+		doc = &lspDocument{}
+		s.docs[uri] = doc
+	}
+	version := doc.version + 1
+	var err error
+	if p.kind == docNotifyOpen && !doc.open {
+		err = client.DidOpen(uri, languageIDForPath(p.path), version, p.text)
+	} else {
+		err = client.DidChangeFull(uri, version, p.text)
+	}
+	if err != nil {
+		return fmt.Errorf("lsp_service: 同步 %s: %w", filepath.Base(p.path), err)
+	}
+	doc.version, doc.text, doc.open = version, p.text, true
+	if p.save {
+		if err := client.DidSave(uri); err != nil {
+			return fmt.Errorf("lsp_service: 保存 %s: %w", filepath.Base(p.path), err)
+		}
+	}
+	return nil
+}
+
+// ChangeFile sends a textDocument/didChange notification and increments the
+// document version. Small edits are sent as ranged incremental changes; the
+// full text is used only when no minimal range can be computed. The document
+// must have been opened with OpenFile first.
+//
+// While gopls is still initializing the newest text is folded into the queued
+// didOpen instead, so the server receives the current buffer exactly once.
 func (s *lspService) ChangeFile(path, text string) error {
 	uri := s.uriForPath(path)
 	if uri == "" {
@@ -288,16 +601,62 @@ func (s *lspService) ChangeFile(path, text string) error {
 	if client == nil {
 		return errLSPServiceStopped
 	}
+	if s.state != lspStateReady {
+		if p := s.pending[uri]; p != nil && p.kind != docNotifyClose {
+			p.text = text
+			return nil
+		}
+		return errLSPDocumentClosed
+	}
 	doc := s.docs[uri]
 	if doc == nil || !doc.open {
 		return errLSPDocumentClosed
 	}
 	version := doc.version + 1
-	if err := client.DidChangeFull(uri, version, text); err != nil {
+	if ch, changed := singleTextChange(doc.text, text); changed {
+		if err := client.DidChangeIncremental(uri, version, doc.text, []lsp.TextDocumentContentChangeEvent{ch}); err != nil {
+			return fmt.Errorf("lsp_service: ChangeFile %s: %w", filepath.Base(path), err)
+		}
+	} else if err := client.DidChangeFull(uri, version, text); err != nil {
 		return fmt.Errorf("lsp_service: ChangeFile %s: %w", filepath.Base(path), err)
 	}
 	doc.version, doc.text = version, text
 	return nil
+}
+
+// singleTextChange computes one minimal range replacement between two texts.
+// Typing and small edits produce a tiny didChange payload even for large files;
+// full-text sync remains the fallback when nothing can be narrowed down.
+func singleTextChange(oldText, newText string) (lsp.TextDocumentContentChangeEvent, bool) {
+	if oldText == newText {
+		return lsp.TextDocumentContentChangeEvent{}, false
+	}
+	// Compare bytes, not two whole []rune copies. Prefix/suffix are then moved
+	// to UTF-8 boundaries so the changed slice always lands on valid runes.
+	start := 0
+	for start < len(oldText) && start < len(newText) && oldText[start] == newText[start] {
+		start++
+	}
+	for start > 0 && start < len(oldText) && !utf8.RuneStart(oldText[start]) {
+		start--
+	}
+	oldEnd, newEnd := len(oldText), len(newText)
+	for oldEnd > start && newEnd > start && oldText[oldEnd-1] == newText[newEnd-1] {
+		oldEnd--
+		newEnd--
+	}
+	for oldEnd < len(oldText) && !utf8.RuneStart(oldText[oldEnd]) {
+		oldEnd++
+	}
+	for newEnd < len(newText) && !utf8.RuneStart(newText[newEnd]) {
+		newEnd++
+	}
+	if start == oldEnd && start == newEnd {
+		return lsp.TextDocumentContentChangeEvent{}, false
+	}
+	return lsp.TextDocumentContentChangeEvent{
+		Start: start, End: oldEnd, NewText: newText[start:newEnd],
+	}, true
 }
 
 // SaveFile notifies gopls that the document was written to disk
@@ -313,6 +672,13 @@ func (s *lspService) SaveFile(path string) error {
 	client := s.client
 	if client == nil {
 		return errLSPServiceStopped
+	}
+	if s.state != lspStateReady {
+		if p := s.pending[uri]; p != nil && p.kind != docNotifyClose {
+			p.save = true
+			return nil
+		}
+		return errLSPDocumentClosed
 	}
 	if doc := s.docs[uri]; doc == nil || !doc.open {
 		return errLSPDocumentClosed
@@ -339,6 +705,13 @@ func (s *lspService) CloseFile(path string) error {
 		// Nothing is open on a stopped service.
 		return nil
 	}
+	if s.state != lspStateReady {
+		// The didOpen is still queued: dropping it is enough, the server was
+		// never told about the document and a didClose would be a protocol
+		// violation.
+		delete(s.pending, uri)
+		return nil
+	}
 	doc := s.docs[uri]
 	if doc == nil || !doc.open {
 		return nil
@@ -348,6 +721,10 @@ func (s *lspService) CloseFile(path string) error {
 	}
 	// Keep the entry so the version keeps increasing if the file is reopened.
 	doc.open, doc.text = false, ""
+	// Diagnostics are only meaningful while the document is open; dropping the
+	// snapshot here prevents long sessions from retaining every file gopls ever
+	// diagnosed.
+	client.ClearDiagnostics(uri)
 	return nil
 }
 
@@ -454,6 +831,76 @@ func (s *lspService) Completion(ctx context.Context, path string, line, col int)
 	return items, nil
 }
 
+// References returns locations referencing the symbol at the zero-based rune
+// column.
+func (s *lspService) References(ctx context.Context, path string, line, col int, includeDeclaration bool) ([]lsp.Location, error) {
+	client, err := s.startedClient()
+	if err != nil {
+		return nil, err
+	}
+	uri, pos, err := s.positionFor(path, line, col)
+	if err != nil {
+		return nil, err
+	}
+	locations, err := client.References(ctx, uri, pos.Line, pos.Character, includeDeclaration)
+	if err != nil {
+		return nil, fmt.Errorf("lsp_service: References %s: %w", filepath.Base(path), err)
+	}
+	return locations, nil
+}
+
+// Rename requests workspace edits for renaming the symbol at the position.
+func (s *lspService) Rename(ctx context.Context, path string, line, col int, newName string) (*lsp.WorkspaceEdit, error) {
+	client, err := s.startedClient()
+	if err != nil {
+		return nil, err
+	}
+	uri, pos, err := s.positionFor(path, line, col)
+	if err != nil {
+		return nil, err
+	}
+	edit, err := client.Rename(ctx, uri, pos.Line, pos.Character, newName)
+	if err != nil {
+		return nil, fmt.Errorf("lsp_service: Rename %s: %w", filepath.Base(path), err)
+	}
+	return edit, nil
+}
+
+// CodeAction returns Quick Fixes for the current caret line.
+func (s *lspService) CodeAction(ctx context.Context, path string, line, col int) ([]lsp.CodeAction, error) {
+	client, err := s.startedClient()
+	if err != nil {
+		return nil, err
+	}
+	uri, pos, err := s.positionFor(path, line, col)
+	if err != nil {
+		return nil, err
+	}
+	r := lsp.Range{Start: lsp.Position{Line: pos.Line, Character: pos.Character}, End: lsp.Position{Line: pos.Line, Character: pos.Character}}
+	actions, err := client.CodeAction(ctx, uri, r, s.Diagnostics(path))
+	if err != nil {
+		return nil, fmt.Errorf("lsp_service: CodeAction %s: %w", filepath.Base(path), err)
+	}
+	return actions, nil
+}
+
+// DocumentSymbol returns the symbols of path, or nil when gopls has none.
+func (s *lspService) DocumentSymbol(ctx context.Context, path string) ([]lsp.DocumentSymbol, error) {
+	client, err := s.startedClient()
+	if err != nil {
+		return nil, err
+	}
+	uri := s.uriForPath(path)
+	if uri == "" {
+		return nil, errors.New("lsp_service: 空路径")
+	}
+	symbols, err := client.DocumentSymbol(ctx, uri)
+	if err != nil {
+		return nil, fmt.Errorf("lsp_service: DocumentSymbol %s: %w", filepath.Base(path), err)
+	}
+	return symbols, nil
+}
+
 // Status reports the human readable service state:
 //
 //   - "gopls: 未启动" before the first Start and when Start could not resolve an
@@ -469,6 +916,49 @@ func (s *lspService) Status() string {
 	return s.status
 }
 
+// State reports the coarse lifecycle state of the service.
+func (s *lspService) State() lspState {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.state
+}
+
+// Ready reports whether gopls finished the initialize handshake and can serve
+// requests. It is the state check the UI must use instead of pattern matching
+// the human readable Status text.
+func (s *lspService) Ready() bool {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.state == lspStateReady && s.client != nil
+}
+
+// Starting reports whether the initialize handshake is still in progress.
+// Requests are refused during that window, but document notifications are
+// queued instead of being lost.
+func (s *lspService) Starting() bool {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.state == lspStateStarting && s.client != nil
+}
+
+// DocumentVersion reports the LSP version the service last synchronised for
+// path and whether the document is currently open. A workspace edit carries the
+// version it was computed against; comparing them keeps an edit from being
+// applied to a buffer that changed while the request was in flight.
+func (s *lspService) DocumentVersion(path string) (int, bool) {
+	uri := s.uriForPath(path)
+	if uri == "" {
+		return 0, false
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	doc := s.docs[uri]
+	if doc == nil || !doc.open {
+		return 0, false
+	}
+	return doc.version, true
+}
+
 // SetOnDiagnostics installs the callback invoked whenever gopls publishes
 // diagnostics for a document. fn receives the document URI; use PathForURI to
 // map it back to a filesystem path.
@@ -479,9 +969,11 @@ func (s *lspService) Status() string {
 // the callback is where the UI should schedule a redraw or update its problems
 // list.
 func (s *lspService) SetOnDiagnostics(fn func(uri string)) {
-	s.mu.Lock()
-	s.onDiag = fn
-	s.mu.Unlock()
+	if fn == nil {
+		s.onDiag.Store(nil)
+		return
+	}
+	s.onDiag.Store(&fn)
 }
 
 // PathForURI converts a document URI, such as the argument of the
@@ -513,12 +1005,17 @@ func RuneColumnToLSP(line string, runeCol int) int {
 	return lsp.RuneToUTF16(line, runeCol)
 }
 
-// startedClient returns the live client or errLSPServiceStopped.
+// startedClient returns the live, initialized client. A client that is still
+// starting is refused with errLSPServiceStarting: requests are not queued
+// because a stale answer for a not-yet-open document is worse than none.
 func (s *lspService) startedClient() (*lsp.Client, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	if s.client == nil {
 		return nil, errLSPServiceStopped
+	}
+	if s.state != lspStateReady {
+		return nil, errLSPServiceStarting
 	}
 	return s.client, nil
 }
@@ -550,20 +1047,22 @@ func (s *lspService) positionFor(path string, line, runeCol int) (string, lsp.Po
 }
 
 // dispatchDiagnostics forwards a client diagnostics notification to the UI
-// callback. The callback is read under the lock but invoked outside it, so it
-// may call back into the service.
+// callback. The callback is loaded atomically and invoked without the service
+// lock: markDocumentChanged calls it synchronously from inside OpenFile while
+// OpenFile holds mu, and a locking dispatcher self-deadlocked the UI goroutine.
 func (s *lspService) dispatchDiagnostics(uri string) {
-	s.mu.Lock()
-	fn := s.onDiag
-	s.mu.Unlock()
-	if fn != nil {
-		fn(uri)
+	p := s.onDiag.Load()
+	if p == nil || *p == nil {
+		return
 	}
+	(*p)(uri)
 }
 
-// setStatus updates the status string under the lock.
-func (s *lspService) setStatus(status string) {
+// setStatus updates the lifecycle state and its human readable description
+// under the lock.
+func (s *lspService) setStatus(state lspState, status string) {
 	s.mu.Lock()
+	s.state = state
 	s.status = status
 	s.mu.Unlock()
 }
@@ -584,21 +1083,17 @@ func (s *lspService) uriForPath(path string) string {
 }
 
 // resolveGoplsPath locates the gopls executable. A non-empty configured path
-// (settings.json "goplsPath") wins; otherwise "gopls" is resolved on PATH.
+// (settings.json "goplsPath") wins, then the same search order the development
+// tool panel uses (PATH, GOPATH/bin, GOBIN, well-known install dirs, GOPATH
+// tree), so a tool shown as installed can actually be started.
 func resolveGoplsPath(configured string) (string, error) {
-	configured = strings.TrimSpace(configured)
-	if configured != "" {
-		path, err := exec.LookPath(configured)
-		if err != nil {
-			return "", fmt.Errorf("goplsPath %q 不可用: %w", configured, err)
-		}
+	if path := resolveExternalTool(configured, "gopls"); path != "" {
 		return path, nil
 	}
-	path, err := exec.LookPath("gopls")
-	if err != nil {
-		return "", fmt.Errorf("PATH 中找不到 gopls（可在 settings.json 的 goplsPath 指定）: %w", err)
+	if strings.TrimSpace(configured) != "" {
+		return "", fmt.Errorf("goplsPath %q 不可用", strings.TrimSpace(configured))
 	}
-	return path, nil
+	return "", errors.New("PATH 中找不到 gopls（可在 settings.json 的 goplsPath 指定，或运行 go install golang.org/x/tools/gopls@latest）")
 }
 
 // languageIDForPath maps a file name to the LSP language identifier sent with

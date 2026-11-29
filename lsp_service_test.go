@@ -6,14 +6,180 @@ package main
 // server being available.
 
 import (
+	"bytes"
 	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
 	"os"
 	"os/exec"
 	"path/filepath"
+	"strconv"
 	"strings"
+	"sync"
 	"testing"
 	"time"
+
+	"lumen/internal/lsp"
 )
+
+// frameTransport is an in-memory LSP transport used by the service tests. It
+// records every frame the client writes and immediately answers requests with a
+// null result, so the service lifecycle (queueing, flushing, stopping) can be
+// exercised without launching a real gopls process.
+type frameTransport struct {
+	mu   sync.Mutex
+	cond *sync.Cond
+
+	incoming bytes.Buffer // frames waiting to be read by the client
+	pending  bytes.Buffer // bytes written by the client but not yet a whole frame
+	frames   []transportFrame
+	closed   bool
+}
+
+type transportFrame struct {
+	method string
+	params json.RawMessage
+}
+
+func newFrameTransport() *frameTransport {
+	transport := &frameTransport{}
+	transport.cond = sync.NewCond(&transport.mu)
+	return transport
+}
+
+// Write records frames and answers request frames. lsp.Client writes one
+// complete frame per call, but this parser buffers defensively.
+func (t *frameTransport) Write(p []byte) (int, error) {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	t.pending.Write(p)
+	for {
+		header, rest, ok := bytes.Cut(t.pending.Bytes(), []byte("\r\n\r\n"))
+		if !ok {
+			break
+		}
+		length := -1
+		for _, line := range strings.Split(string(header), "\r\n") {
+			name, value, found := strings.Cut(line, ":")
+			if !found || !strings.EqualFold(strings.TrimSpace(name), "Content-Length") {
+				continue
+			}
+			if parsed, err := strconv.Atoi(strings.TrimSpace(value)); err == nil {
+				length = parsed
+			}
+		}
+		if length < 0 || len(rest) < length {
+			break
+		}
+		payload := append([]byte(nil), rest[:length]...)
+		t.pending.Next(len(header) + 4 + length)
+		t.recordLocked(payload)
+	}
+	return len(p), nil
+}
+
+func (t *frameTransport) recordLocked(payload []byte) {
+	var message struct {
+		ID     json.RawMessage `json:"id"`
+		Method string          `json:"method"`
+		Params json.RawMessage `json:"params"`
+	}
+	if err := json.Unmarshal(payload, &message); err != nil {
+		return
+	}
+	t.frames = append(t.frames, transportFrame{method: message.Method, params: message.Params})
+	id := bytes.TrimSpace(message.ID)
+	if message.Method == "" || len(id) == 0 || bytes.Equal(id, []byte("null")) {
+		return
+	}
+	response, err := json.Marshal(map[string]any{"jsonrpc": "2.0", "id": message.ID, "result": nil})
+	if err != nil {
+		return
+	}
+	fmt.Fprintf(&t.incoming, "Content-Length: %d\r\n\r\n", len(response))
+	t.incoming.Write(response)
+	t.cond.Broadcast()
+}
+
+func (t *frameTransport) Read(p []byte) (int, error) {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	for t.incoming.Len() == 0 && !t.closed {
+		t.cond.Wait()
+	}
+	if t.incoming.Len() == 0 {
+		return 0, io.EOF
+	}
+	return t.incoming.Read(p)
+}
+
+func (t *frameTransport) Close() error {
+	t.mu.Lock()
+	t.closed = true
+	t.cond.Broadcast()
+	t.mu.Unlock()
+	return nil
+}
+
+// push delivers a server notification to the client.
+func (t *frameTransport) push(method string, params any) {
+	payload, err := json.Marshal(map[string]any{"jsonrpc": "2.0", "method": method, "params": params})
+	if err != nil {
+		return
+	}
+	t.mu.Lock()
+	fmt.Fprintf(&t.incoming, "Content-Length: %d\r\n\r\n", len(payload))
+	t.incoming.Write(payload)
+	t.cond.Broadcast()
+	t.mu.Unlock()
+}
+
+// recorded returns a copy of the frames the client has written so far.
+func (t *frameTransport) recorded() []transportFrame {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	return append([]transportFrame(nil), t.frames...)
+}
+
+func (t *frameTransport) methods() []string {
+	frames := t.recorded()
+	methods := make([]string, 0, len(frames))
+	for _, frame := range frames {
+		methods = append(methods, frame.method)
+	}
+	return methods
+}
+
+// newServiceWithTransport builds a service whose client talks to an in-memory
+// transport. The handshake is simulated by calling markReady in each test.
+func newServiceWithTransport(t *testing.T, root string) (*lspService, *frameTransport, *lsp.Client) {
+	t.Helper()
+	transport := newFrameTransport()
+	client := lsp.Dial(transport)
+	t.Cleanup(func() { _ = client.Close() })
+	s := newLSPService(&App{root: root})
+	s.mu.Lock()
+	epoch := s.stopEpoch
+	s.mu.Unlock()
+	if !s.attachClient(client, epoch) {
+		t.Fatal("attachClient rejected a fresh client")
+	}
+	return s, transport, client
+}
+
+func waitFor(t *testing.T, what string, condition func() bool) {
+	t.Helper()
+	deadline := time.Now().Add(3 * time.Second)
+	for time.Now().Before(deadline) {
+		if condition() {
+			return
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+	t.Fatalf("timed out waiting for %s", what)
+}
 
 func TestRuneColumnToLSP(t *testing.T) {
 	tests := []struct {
@@ -128,9 +294,17 @@ func TestLSPServiceBeforeStart(t *testing.T) {
 func TestLSPServiceStartFailureStatus(t *testing.T) {
 	root := t.TempDir()
 	missing := filepath.Join(root, "definitely-not-gopls.exe")
+	// Tool discovery now falls back to PATH/GOPATH so a stale configured path
+	// does not break the LSP. Isolate the environment so no real gopls (if the
+	// developer machine has one) can be found.
+	t.Setenv("PATH", t.TempDir())
+	t.Setenv("GOPATH", t.TempDir())
+	t.Setenv("GOBIN", "")
+	t.Setenv("USERPROFILE", t.TempDir())
+	t.Setenv("HOME", t.TempDir())
 	s := newLSPService(&App{root: root, settings: Settings{GoplsPath: missing}})
 	if err := s.Start(context.Background()); err == nil {
-		t.Fatal("Start with a missing goplsPath should fail")
+		t.Fatal("Start with no discoverable gopls should fail")
 	}
 	if got := s.Status(); !strings.Contains(got, "启动失败") {
 		t.Fatalf("Status() after failed Start = %q, want it to contain 启动失败", got)
@@ -203,7 +377,15 @@ func TestLSPServiceLiveGoplsLifecycle(t *testing.T) {
 	}
 	gopls, err := exec.LookPath("gopls")
 	if err != nil {
-		t.Skip("未安装 gopls，跳过联调测试")
+		// The editor resolves tools through the shared resolver, which also
+		// knows GOPATH/bin and the well-known install directories; use the same
+		// lookup so this test runs on machines where gopls is installed but not
+		// on PATH, and skips when it is genuinely absent.
+		if resolved := resolveExternalTool("", "gopls"); resolved != "" {
+			gopls = resolved
+		} else {
+			t.Skip("未安装 gopls，跳过联调测试")
+		}
 	}
 
 	root := t.TempDir()
@@ -255,5 +437,326 @@ func TestLSPServiceLiveGoplsLifecycle(t *testing.T) {
 	}
 	if _, err := s.Hover(context.Background(), path, 0, 0); err == nil {
 		t.Fatal("Hover after Stop should fail")
+	}
+}
+
+func TestLSPServiceQueuesDocumentNotificationsUntilReady(t *testing.T) {
+	root := t.TempDir()
+	s, transport, client := newServiceWithTransport(t, root)
+	path := filepath.Join(root, "main.go")
+	uri := s.uriForPath(path)
+	other := filepath.Join(root, "other.go")
+
+	if s.Ready() {
+		t.Fatal("Ready() before the initialize handshake")
+	}
+	if !s.Starting() {
+		t.Fatalf("State() = %v, want starting", s.State())
+	}
+
+	first := "package main\n"
+	latest := "package main\n\nfunc main() {}\n"
+	if err := s.OpenFile(path, first); err != nil {
+		t.Fatalf("OpenFile while starting: %v", err)
+	}
+	if err := s.ChangeFile(path, latest); err != nil {
+		t.Fatalf("ChangeFile while starting: %v", err)
+	}
+	if err := s.SaveFile(path); err != nil {
+		t.Fatalf("SaveFile while starting: %v", err)
+	}
+	// A queued document that is closed before the flush must not be announced.
+	if err := s.OpenFile(other, "package other\n"); err != nil {
+		t.Fatalf("OpenFile(other) while starting: %v", err)
+	}
+	if err := s.CloseFile(other); err != nil {
+		t.Fatalf("CloseFile(other) while starting: %v", err)
+	}
+
+	if methods := transport.methods(); len(methods) != 0 {
+		t.Fatalf("document notifications written before initialize: %v", methods)
+	}
+	if _, open := s.DocumentVersion(path); open {
+		t.Fatal("document was marked open although its didOpen was never written")
+	}
+	// Requests are refused while starting instead of blocking the caller.
+	if _, err := s.Hover(context.Background(), path, 0, 0); !errors.Is(err, errLSPServiceStarting) {
+		t.Fatalf("Hover while starting = %v, want errLSPServiceStarting", err)
+	}
+
+	if err := s.markReady(client); err != nil {
+		t.Fatalf("markReady: %v", err)
+	}
+	if !s.Ready() || s.State() != lspStateReady {
+		t.Fatalf("service not ready after markReady: Ready=%v State=%v", s.Ready(), s.State())
+	}
+	if got := s.Status(); got != lspStatusReady {
+		t.Fatalf("Status() = %q, want %q", got, lspStatusReady)
+	}
+
+	frames := transport.recorded()
+	methods := transport.methods()
+	wantMethods := []string{"textDocument/didOpen", "textDocument/didSave"}
+	if len(methods) != len(wantMethods) {
+		t.Fatalf("flushed notifications = %v, want %v", methods, wantMethods)
+	}
+	for i, want := range wantMethods {
+		if methods[i] != want {
+			t.Fatalf("flushed notifications = %v, want %v", methods, wantMethods)
+		}
+	}
+	var opened struct {
+		TextDocument struct {
+			URI        string `json:"uri"`
+			LanguageID string `json:"languageId"`
+			Version    int    `json:"version"`
+			Text       string `json:"text"`
+		} `json:"textDocument"`
+	}
+	if err := json.Unmarshal(frames[0].params, &opened); err != nil {
+		t.Fatalf("decode didOpen: %v", err)
+	}
+	if opened.TextDocument.URI != uri || opened.TextDocument.LanguageID != "go" ||
+		opened.TextDocument.Version != 1 || opened.TextDocument.Text != latest {
+		t.Fatalf("didOpen params = %+v, want the newest text at version 1", opened.TextDocument)
+	}
+	version, open := s.DocumentVersion(path)
+	if !open || version != 1 {
+		t.Fatalf("DocumentVersion = (%d, %v), want (1, true)", version, open)
+	}
+
+	// Once ready, changes go out immediately and keep incrementing the version.
+	before := len(transport.recorded())
+	if err := s.ChangeFile(path, "package main\n"); err != nil {
+		t.Fatalf("ChangeFile after ready: %v", err)
+	}
+	frames = transport.recorded()
+	if len(frames) != before+1 {
+		t.Fatalf("frames after ChangeFile = %d, want %d", len(frames), before+1)
+	}
+	last := frames[len(frames)-1]
+	if last.method != "textDocument/didChange" {
+		t.Fatalf("last method = %q, want textDocument/didChange", last.method)
+	}
+	var changed struct {
+		TextDocument struct {
+			URI     string `json:"uri"`
+			Version int    `json:"version"`
+		} `json:"textDocument"`
+		ContentChanges []struct {
+			Text string `json:"text"`
+		} `json:"contentChanges"`
+	}
+	if err := json.Unmarshal(last.params, &changed); err != nil {
+		t.Fatalf("decode didChange: %v", err)
+	}
+	if changed.TextDocument.URI != uri || changed.TextDocument.Version != 2 {
+		t.Fatalf("didChange textDocument = %+v, want version 2", changed.TextDocument)
+	}
+	if len(changed.ContentChanges) != 1 {
+		t.Fatalf("didChange carries %d changes, want one ranged change", len(changed.ContentChanges))
+	}
+
+	if err := s.CloseFile(path); err != nil {
+		t.Fatalf("CloseFile: %v", err)
+	}
+	methods = transport.methods()
+	if got := methods[len(methods)-1]; got != "textDocument/didClose" {
+		t.Fatalf("last method = %q, want textDocument/didClose", got)
+	}
+	if _, open := s.DocumentVersion(path); open {
+		t.Fatal("document still reported open after CloseFile")
+	}
+}
+
+func TestLSPServiceDiagnosticsClearedOnChange(t *testing.T) {
+	root := t.TempDir()
+	s, transport, client := newServiceWithTransport(t, root)
+	path := filepath.Join(root, "main.go")
+	uri := s.uriForPath(path)
+	if err := s.OpenFile(path, "package main\n"); err != nil {
+		t.Fatalf("OpenFile: %v", err)
+	}
+	if err := s.markReady(client); err != nil {
+		t.Fatalf("markReady: %v", err)
+	}
+
+	transport.push("textDocument/publishDiagnostics", map[string]any{
+		"uri":     uri,
+		"version": 1,
+		"diagnostics": []any{map[string]any{
+			"range":    map[string]any{"start": map[string]int{"line": 0, "character": 0}, "end": map[string]int{"line": 0, "character": 7}},
+			"severity": 1,
+			"message":  "undefined: pkg",
+		}},
+	})
+	waitFor(t, "the published diagnostics", func() bool { return len(s.Diagnostics(path)) == 1 })
+
+	// The text those ranges describe is gone after a change. Keeping the
+	// snapshot would project the ranges onto unrelated characters.
+	if err := s.ChangeFile(path, "package main\n\nvar x = 1\n"); err != nil {
+		t.Fatalf("ChangeFile: %v", err)
+	}
+	if diagnostics := s.Diagnostics(path); len(diagnostics) != 0 {
+		t.Fatalf("Diagnostics after ChangeFile = %+v, want nil until gopls republishes", diagnostics)
+	}
+
+	transport.push("textDocument/publishDiagnostics", map[string]any{
+		"uri":     uri,
+		"version": 2,
+		"diagnostics": []any{map[string]any{
+			"range":    map[string]any{"start": map[string]int{"line": 2, "character": 4}, "end": map[string]int{"line": 2, "character": 5}},
+			"severity": 2,
+			"message":  "unused variable",
+		}},
+	})
+	waitFor(t, "the republished diagnostics", func() bool {
+		diagnostics := s.Diagnostics(path)
+		return len(diagnostics) == 1 && diagnostics[0].Message == "unused variable"
+	})
+}
+
+func TestLSPServiceStopAsync(t *testing.T) {
+	root := t.TempDir()
+	s, transport, client := newServiceWithTransport(t, root)
+	path := filepath.Join(root, "main.go")
+	if err := s.OpenFile(path, "package main\n"); err != nil {
+		t.Fatalf("OpenFile: %v", err)
+	}
+	if err := s.markReady(client); err != nil {
+		t.Fatalf("markReady: %v", err)
+	}
+
+	start := time.Now()
+	done := s.StopAsync()
+	if elapsed := time.Since(start); elapsed > time.Second {
+		t.Fatalf("StopAsync blocked for %v", elapsed)
+	}
+	// The service is stopped immediately even though gopls is still exiting.
+	if s.Ready() || s.State() != lspStateStopped {
+		t.Fatalf("Ready=%v State=%v after StopAsync, want stopped", s.Ready(), s.State())
+	}
+	if got := s.Status(); got != lspStatusStopped {
+		t.Fatalf("Status() = %q, want %q", got, lspStatusStopped)
+	}
+	select {
+	case err := <-done:
+		if err != nil {
+			t.Fatalf("StopAsync: %v", err)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("StopAsync did not finish")
+	}
+	methods := transport.methods()
+	sawShutdown, sawExit := false, false
+	for _, method := range methods {
+		switch method {
+		case "shutdown":
+			sawShutdown = true
+		case "exit":
+			sawExit = true
+		}
+	}
+	if !sawShutdown || !sawExit {
+		t.Fatalf("shutdown handshake methods = %v, want shutdown and exit", methods)
+	}
+	if err := s.OpenFile(path, "package main\n"); !errors.Is(err, errLSPServiceStopped) {
+		t.Fatalf("OpenFile after StopAsync = %v, want errLSPServiceStopped", err)
+	}
+	// A second StopAsync is an immediately completed no-op.
+	select {
+	case err := <-s.StopAsync():
+		if err != nil {
+			t.Fatalf("second StopAsync: %v", err)
+		}
+	case <-time.After(time.Second):
+		t.Fatal("second StopAsync blocked")
+	}
+}
+
+func TestLSPServiceStopAsyncBeforeStart(t *testing.T) {
+	s := newLSPService(&App{root: t.TempDir()})
+	select {
+	case err := <-s.StopAsync():
+		if err != nil {
+			t.Fatalf("StopAsync before Start = %v", err)
+		}
+	case <-time.After(time.Second):
+		t.Fatal("StopAsync before Start blocked")
+	}
+	if got, want := s.Status(), lspStatusNotStarted; got != want {
+		t.Fatalf("Status() after no-op StopAsync = %q, want %q", got, want)
+	}
+}
+
+func TestLSPServiceStopDuringStartup(t *testing.T) {
+	s := newLSPService(&App{root: t.TempDir()})
+	s.mu.Lock()
+	epoch := s.stopEpoch
+	s.state = lspStateStarting
+	s.status = lspStatusStarting
+	s.mu.Unlock()
+
+	select {
+	case err := <-s.StopAsync():
+		if err != nil {
+			t.Fatalf("StopAsync: %v", err)
+		}
+	case <-time.After(time.Second):
+		t.Fatal("StopAsync blocked")
+	}
+	if s.State() != lspStateStopped || s.Status() != lspStatusStopped {
+		t.Fatalf("State=%v Status=%q after stopping a startup, want stopped", s.State(), s.Status())
+	}
+	// The worker of the cancelled start must not resurrect the service when it
+	// finally publishes its client.
+	late := lsp.Dial(nil)
+	if s.attachClient(late, epoch) {
+		t.Fatal("a client from a cancelled start was attached after Stop")
+	}
+	if s.Ready() {
+		t.Fatal("service became ready through a cancelled start")
+	}
+}
+
+func TestLSPServiceStartAsyncOnReadyIsImmediate(t *testing.T) {
+	s, _, client := newServiceWithTransport(t, t.TempDir())
+	if err := s.markReady(client); err != nil {
+		t.Fatalf("markReady: %v", err)
+	}
+	select {
+	case err := <-s.StartAsync(context.Background()):
+		if err != nil {
+			t.Fatalf("StartAsync on a ready service = %v", err)
+		}
+	case <-time.After(time.Second):
+		t.Fatal("StartAsync on a ready service blocked")
+	}
+}
+
+func TestLSPServiceStartAsyncFailureDoesNotBlock(t *testing.T) {
+	root := t.TempDir()
+	t.Setenv("PATH", t.TempDir())
+	t.Setenv("GOPATH", t.TempDir())
+	t.Setenv("GOBIN", "")
+	t.Setenv("USERPROFILE", t.TempDir())
+	t.Setenv("HOME", t.TempDir())
+	s := newLSPService(&App{root: root, settings: Settings{GoplsPath: filepath.Join(root, "no-gopls.exe")}})
+
+	start := time.Now()
+	result := s.StartAsync(context.Background())
+	if elapsed := time.Since(start); elapsed > time.Second {
+		t.Fatalf("StartAsync blocked for %v before returning", elapsed)
+	}
+	select {
+	case err := <-result:
+		if err == nil {
+			t.Fatal("StartAsync without a gopls executable reported success")
+		}
+	case <-time.After(10 * time.Second):
+		t.Fatal("StartAsync never reported the failure")
+	}
+	if got := s.Status(); !strings.Contains(got, "启动失败") {
+		t.Fatalf("Status() after failed StartAsync = %q, want 启动失败", got)
 	}
 }

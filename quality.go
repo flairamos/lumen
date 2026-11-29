@@ -1,25 +1,32 @@
 package main
 
 import (
-	"os/exec"
 	"path/filepath"
 	"regexp"
 	"strconv"
 	"strings"
-	"sync"
 	"time"
 )
 
-// qualityMu guards the quality result sets while the runner updates them from a
-// background goroutine.
-var qualityMu sync.Mutex
+// qualityResult is produced by the background quality runner and applied on
+// the UI goroutine in the frame loop.
+type qualityResult struct {
+	problems []problem
+	// note carries a failure that produced no parsable findings (missing go,
+	// non-module workspace, build failure). Without it an empty problem list was
+	// reported as "passed", hiding a broken tool invocation.
+	note string
+}
 
 var qualityLineRe = regexp.MustCompile(`^(.+?\.go):(\d+):(\d+):\s*(.*)$`)
 
 // runQualityCheck runs go vet (and staticcheck when available) on the
-// workspace and merges their findings into the problems list.
+// workspace in the background. It must be called from the UI goroutine; the
+// results arrive on qualityCh and are merged by handleQualityResult, so the
+// worker never touches the editor, the problem list or any widget state.
 func (a *App) runQualityCheck() {
 	if a.root == "" {
+		a.status = "请先打开工作区"
 		return
 	}
 	if a.qualityRunning {
@@ -27,53 +34,103 @@ func (a *App) runQualityCheck() {
 	}
 	a.qualityRunning = true
 	a.status = "质量检测中…"
-	go func() {
-		root := a.root
-		var problems []problem
-		var outputs []string
-
-		vet := hiddenCommand("go", "vet", "./...")
-		vet.Dir = root
-		if data, err := vet.CombinedOutput(); err != nil {
-			outputs = append(outputs, string(data))
-			problems = append(problems, parseQualityOutput(string(data), "go vet")...)
-		}
-
-		staticcheck := a.settings.StaticcheckPath
-		if strings.TrimSpace(staticcheck) == "" {
-			if p, err := exec.LookPath("staticcheck"); err == nil {
-				staticcheck = p
-			}
-		}
+	root := a.root
+	staticcheck := a.cachedToolPath("staticcheck")
+	// The cache is filled by the startup probe; resolve now on the UI thread if
+	// it is not there yet so the worker does not shell out to `go env`.
+	if staticcheck == "" {
+		staticcheck = resolveExternalTool(a.settings.StaticcheckPath, "staticcheck")
 		if staticcheck != "" {
-			cmd := hiddenCommand(staticcheck, "./...")
-			cmd.Dir = root
-			if data, err := cmd.CombinedOutput(); err != nil {
-				outputs = append(outputs, string(data))
-				problems = append(problems, parseQualityOutput(string(data), "staticcheck")...)
+			a.cacheToolPath("staticcheck", staticcheck)
+		}
+	}
+	go func() {
+		problems, note := runQualityTools(root, staticcheck)
+		res := qualityResult{problems: problems, note: note}
+		// Keep only the newest result; a second check cannot start while
+		// qualityRunning is set, but a result may still be queued.
+		select {
+		case a.qualityCh <- res:
+		default:
+			select {
+			case <-a.qualityCh:
+			default:
+			}
+			select {
+			case a.qualityCh <- res:
+			default:
 			}
 		}
-
-		qualityMu.Lock()
-		a.qualityProblems = problems
-		qualityMu.Unlock()
-		a.qualityRunning = false
-		a.updateProblems()
-		if len(problems) == 0 {
-			a.status = "质量检测通过"
-		} else {
-			a.status = "质量检测: " + strconv.Itoa(len(problems)) + " 个问题"
-		}
-		_ = outputs
+		a.invalidateWindow()
 	}()
 }
 
-// parseQualityOutput parses `path:line:col: message` tool output.
-func parseQualityOutput(out, tool string) []problem {
+// runQualityTools executes the enabled analyzers and converts their output into
+// problems. It is safe to call from any goroutine.
+func runQualityTools(root, staticcheck string) ([]problem, string) {
+	var problems []problem
+	var note string
+
+	vet := hiddenCommand("go", "vet", "./...")
+	vet.Dir = root
+	if data, err := vet.CombinedOutput(); err != nil {
+		parsed := parseQualityOutput(string(data), "go vet", root)
+		problems = append(problems, parsed...)
+		if len(parsed) == 0 && note == "" {
+			note = qualityRunNote("go vet", err, string(data))
+		}
+	}
+
+	if staticcheck != "" {
+		cmd := hiddenCommand(staticcheck, "./...")
+		cmd.Dir = root
+		if data, err := cmd.CombinedOutput(); err != nil {
+			parsed := parseQualityOutput(string(data), "staticcheck", root)
+			problems = append(problems, parsed...)
+			if len(parsed) == 0 && note == "" {
+				note = qualityRunNote("staticcheck", err, string(data))
+			}
+		}
+	}
+	return problems, note
+}
+
+// qualityRunNote condenses a failed analyzer invocation into one status line.
+func qualityRunNote(tool string, err error, output string) string {
+	msg := tool + ": " + err.Error()
+	if out := strings.TrimSpace(output); out != "" {
+		if len([]rune(out)) > 160 {
+			out = string([]rune(out)[:160]) + "…"
+		}
+		msg += " — " + strings.Join(strings.Fields(out), " ")
+	}
+	return msg
+}
+
+// handleQualityResult merges a finished check into the problem list.
+func (a *App) handleQualityResult(res qualityResult) {
+	a.qualityRunning = false
+	a.qualityProblems = res.problems
+	a.updateProblems()
+	if len(res.problems) == 0 {
+		if res.note != "" {
+			a.status = "质量检测失败: " + res.note
+			return
+		}
+		a.status = "质量检测通过"
+		return
+	}
+	a.status = "质量检测: " + strconv.Itoa(len(res.problems)) + " 个问题"
+}
+
+// parseQualityOutput parses `path:line:col: message` tool output. Paths printed
+// by go vet/staticcheck are relative to the workspace root, so they are joined
+// with it; otherwise opening a problem would resolve against Lumen's own cwd.
+func parseQualityOutput(out, tool, root string) []problem {
 	var problems []problem
 	for _, line := range strings.Split(out, "\n") {
 		line = strings.TrimSpace(line)
-		if line == "" {
+		if line == "" || strings.HasPrefix(line, "#") {
 			continue
 		}
 		m := qualityLineRe.FindStringSubmatch(line)
@@ -85,8 +142,12 @@ func parseQualityOutput(out, tool string) []problem {
 		if err1 != nil || err2 != nil {
 			continue
 		}
+		path := filepath.Clean(m[1])
+		if !filepath.IsAbs(path) && root != "" {
+			path = filepath.Join(root, path)
+		}
 		problems = append(problems, problem{
-			Path:     filepath.Clean(m[1]),
+			Path:     path,
 			Line:     lineNo,
 			Col:      colNo,
 			Severity: "warning",
@@ -99,21 +160,44 @@ func parseQualityOutput(out, tool string) []problem {
 // invalidateQuality drops cached go vet / staticcheck findings: they are
 // stale as soon as the buffer changes or is saved.
 func (a *App) invalidateQuality() {
-	qualityMu.Lock()
 	a.qualityProblems = nil
-	qualityMu.Unlock()
 }
 
-// mergeQualityProblems appends tool findings to the current problem list.
+// mergeQualityProblems appends tool findings to the current problem list,
+// skipping rows that an LSP diagnostic already reports at the same position.
 func (a *App) mergeQualityProblems(out []problem) []problem {
-	qualityMu.Lock()
-	defer qualityMu.Unlock()
-	return append(out, a.qualityProblems...)
+	if len(a.qualityProblems) == 0 {
+		return out
+	}
+	seen := make(map[string]bool, len(out))
+	key := func(p problem) string {
+		return p.Path + "\x00" + itoa(p.Line) + "\x00" + itoa(p.Col)
+	}
+	for _, p := range out {
+		seen[key(p)] = true
+	}
+	for _, p := range a.qualityProblems {
+		k := key(p)
+		if seen[k] {
+			continue
+		}
+		seen[k] = true
+		out = append(out, p)
+	}
+	return out
 }
 
-// qualityOnSave runs the check after a successful save when enabled.
+// qualityOnSave asks the frame loop to run the check after a successful save
+// when enabled. The timer only posts a request; it never touches App state.
 func (a *App) qualityOnSave() {
-	if a.settings.QualityOnSave {
-		time.AfterFunc(300*time.Millisecond, a.runQualityCheck)
+	if !a.settings.QualityOnSave {
+		return
 	}
+	time.AfterFunc(300*time.Millisecond, func() {
+		select {
+		case a.qualityReqCh <- struct{}{}:
+		default:
+		}
+		a.invalidateWindow()
+	})
 }

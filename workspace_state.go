@@ -1,12 +1,10 @@
 package main
 
 import (
-	"context"
 	"encoding/json"
 	"os"
 	"path/filepath"
 	"strings"
-	"time"
 
 	"gioui.org/widget"
 )
@@ -15,26 +13,34 @@ type workspaceState struct {
 	Recent []string `json:"recent,omitempty"`
 }
 
-func contextWithTimeout(seconds int) (context.Context, context.CancelFunc) {
-	return context.WithTimeout(context.Background(), time.Duration(seconds)*time.Second)
-}
-
 func workspaceStatePath() string {
-	base, err := os.UserConfigDir()
-	if err != nil || base == "" {
-		base = os.TempDir()
-	}
-	return filepath.Join(base, "lumen", "state.json")
+	return filepath.Join(lumenStateDir(), "state.json")
 }
 
 func loadWorkspaceState() workspaceState {
 	var st workspaceState
-	data, err := os.ReadFile(workspaceStatePath())
-	if err != nil {
+	path := workspaceStatePath()
+	data, err := os.ReadFile(path)
+	migrated := false
+	if err != nil && os.IsNotExist(err) {
+		// Migrate the pre-GOPATH location once, so recent workspaces survive the
+		// switch to <GOPATH>/lumen.
+		if legacy := legacyStateDir(); legacy != "" {
+			if old, readErr := os.ReadFile(filepath.Join(legacy, "state.json")); readErr == nil {
+				data = old
+				migrated = true
+			}
+		}
+	}
+	if len(data) == 0 {
 		return st
 	}
 	data = []byte(strings.TrimPrefix(string(data), "\ufeff"))
 	_ = json.Unmarshal(data, &st)
+	if migrated && len(st.Recent) > 0 {
+		// Persist the migrated list in the new location.
+		saveWorkspaceState(st)
+	}
 	return st
 }
 
@@ -110,26 +116,50 @@ func (a *App) closeWorkspace() {
 			return
 		}
 	}
+	// Shut the services down off the UI thread: a graceful gopls/dlv shutdown
+	// can take seconds and must not freeze the frame.
 	if a.debug != nil {
-		_ = a.debug.Stop()
+		go func() { _ = a.debug.Stop() }()
 	}
 	if a.lsp != nil {
-		_ = a.lsp.Stop()
+		a.lsp.StopAsync()
 	}
 	a.root = ""
 	a.setPath = ""
+	a.importIndex = nil
+	a.importIndexReady = false
+	a.importIndexBusy = false
+	a.importIndexRoot = ""
+	a.importIndexSeq++
+	for _, tab := range a.tabs {
+		if tab.Large != nil {
+			tab.Large.Close()
+		}
+	}
 	a.tabs = nil
 	a.active = 0
 	a.tabClicks = map[string]*widget.Clickable{}
 	a.tabClose = map[string]*widget.Clickable{}
 	a.treeClicks = map[string]*widget.Clickable{}
 	a.treeExpanded = map[string]bool{}
+	a.treeRebuildPending = false
+	a.treeSelected = ""
+	a.treeMenu = false
+	a.treePrompt = false
+	a.treeConfirm = false
+	a.overlayActs = map[string]*widget.Clickable{}
+	a.palClicks = nil
+	a.pickerItems = nil
 	a.treeRows = nil
+	a.searchSeq++
 	a.searchHits = nil
 	a.searchQuery = ""
+	a.searchPending = false
 	a.qualityProblems = nil
 	a.workspaceFiles = nil
 	a.workspaceFileCount = 0
+	a.scanSeq++
+	a.treeRows = nil
 	a.showTree = false
 	a.showWorkspace = false
 	a.showSearch = false
@@ -141,6 +171,9 @@ func (a *App) closeWorkspace() {
 	a.updateProblems()
 	a.clearGitStatus()
 	a.status = "已关闭工作区"
+	if a.terminalPane != nil {
+		a.terminalPane.SetCwd("")
+	}
 }
 
 // openWorkspace switches the editor to another folder. Unsaved tabs are kept
@@ -163,11 +196,22 @@ func (a *App) openWorkspace(root string) {
 			return
 		}
 	}
+	// The debugger belongs to the previous workspace; leaving it running would
+	// keep the old debuggee alive and re-apply its breakpoints to the new folder.
+	if a.debug != nil {
+		go func() { _ = a.debug.Stop() }()
+	}
 	if a.lsp != nil {
-		_ = a.lsp.Stop()
+		a.lsp.StopAsync()
 	}
 	a.root = root
 	a.setPath = filepath.Join(root, "settings.json")
+	a.settingsBroken = false
+	a.importIndex = nil
+	a.importIndexReady = false
+	a.importIndexBusy = false
+	a.importIndexRoot = ""
+	a.importIndexSeq++
 	prev := a.settings
 	if st, err := loadSettings(a.setPath); err == nil {
 		// Appearance is a session-level preference: opening another folder
@@ -178,34 +222,61 @@ func (a *App) openWorkspace(root string) {
 		st.FontSize = prev.FontSize
 		st.TabSize = prev.TabSize
 		a.settings = st
+	} else if !os.IsNotExist(err) {
+		// A broken file is reported and left untouched instead of being
+		// overwritten with defaults on the next preference change.
+		a.settingsBroken = true
+		a.status = err.Error()
 	} else {
 		// Fresh workspace without settings.json: inherit the current prefs
 		// (not the fixed dark default) and persist them for next launch.
-		_ = saveSettings(a.setPath, a.settings)
+		a.persistSettings()
 	}
+	if st, err := os.Stat(a.setPath); err == nil {
+		a.settingsMtime = st.ModTime()
+	}
+	a.invalidateToolPaths()
 	a.applyTheme()
+	for _, tab := range a.tabs {
+		if tab.Large != nil {
+			tab.Large.Close()
+		}
+	}
 	a.tabs = nil
 	a.active = 0
 	a.tabClicks = map[string]*widget.Clickable{}
 	a.tabClose = map[string]*widget.Clickable{}
 	a.treeClicks = map[string]*widget.Clickable{}
 	a.treeExpanded = map[string]bool{}
+	a.treeRebuildPending = false
+	a.treeSelected = ""
+	a.treeMenu = false
+	a.treePrompt = false
+	a.treeConfirm = false
+	a.overlayActs = map[string]*widget.Clickable{}
+	a.palClicks = nil
+	a.pickerItems = nil
 	a.treeRows = nil
+	a.searchSeq++
 	a.searchHits = nil
 	a.searchQuery = ""
+	a.searchPending = false
 	a.qualityProblems = nil
+	a.scanSeq++
+	a.workspaceFiles = nil
+	a.workspaceFileCount = 0
 	a.scanTree()
 	a.updateProblems()
 	a.clearGitStatus()
 	a.rememberWorkspace(root)
 	a.showWorkspace = false
 	a.status = "已打开工作区 " + filepath.Base(root)
-	if a.lsp != nil {
-		ctx, cancel := contextWithTimeout(25)
-		defer cancel()
-		_ = a.lsp.Start(ctx)
-		for _, tab := range a.tabs {
-			a.openInLSP(tab)
-		}
+	// gopls stays stopped until a Go file is opened; startLSP handles that.
+	// Refresh source control for the new folder; the panel may still be closed.
+	a.gitRequestRefresh()
+	// Typed terminal commands follow the workspace; run-invoked commands keep
+	// their own cwd.
+	if a.terminalPane != nil {
+		a.terminalPane.SetCwd(root)
 	}
 }

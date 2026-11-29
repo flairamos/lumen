@@ -5,21 +5,29 @@ import (
 	"go/token"
 	"regexp"
 	"strings"
+	"unicode/utf8"
 
 	"github.com/oligo/gvcode/textstyle/syntax"
 )
 
-var goBuiltins = map[string]bool{
+// Predeclared functions and predeclared types are colored differently: types
+// follow named types (purple), functions follow call expressions (teal).
+var goBuiltinFuncs = map[string]bool{
 	"append": true, "cap": true, "clear": true, "close": true, "complex": true,
 	"copy": true, "delete": true, "imag": true, "len": true, "make": true,
 	"max": true, "min": true, "new": true, "panic": true, "print": true,
-	"println": true, "real": true, "recover": true, "error": true,
-	"any": true, "bool": true, "byte": true, "comparable": true,
+	"println": true, "real": true, "recover": true,
+}
+
+var goBuiltinTypes = map[string]bool{
+	"error": true, "any": true, "bool": true, "byte": true, "comparable": true,
 	"complex64": true, "complex128": true, "float32": true, "float64": true,
 	"int": true, "int8": true, "int16": true, "int32": true, "int64": true,
 	"rune": true, "string": true, "uint": true, "uint8": true, "uint16": true,
 	"uint32": true, "uint64": true, "uintptr": true,
 }
+
+var runMarkerRE = regexp.MustCompile(`(?m)^func\s+(main|(Test|Benchmark)[A-Za-z0-9_]*)\s*\(`)
 
 type scanToken struct {
 	off  int
@@ -57,22 +65,52 @@ func goSyntaxTokens(src string) []syntax.Token {
 		}
 		raw = append(raw, scanToken{off: off, end: end, kind: tok, lit: lit})
 	}
+	byteToRune := runeIndexTable(src)
+	runeAt := func(byteOff int) int { return byteToRune[clampInt(byteOff, 0, len(src))] }
+
 	out := make([]syntax.Token, 0, len(raw))
-	runeAt := func(byteOff int) int { return len([]rune(src[:clampInt(byteOff, 0, len(src))])) }
+	// Track import groups so the import path is highlighted as a link. A single
+	// boolean was cleared by an alias identifier (import _ "embed") or by a
+	// comment inside a parenthesized group, losing the link color for the rest
+	// of the group.
+	inImport, importDepth := false, 0
 	for i, rt := range raw {
+		switch {
+		case rt.kind == token.IMPORT:
+			inImport, importDepth = true, 0
+		case inImport && rt.kind == token.LPAREN:
+			importDepth++
+		case inImport && rt.kind == token.RPAREN:
+			if importDepth > 0 {
+				importDepth--
+			}
+			if importDepth == 0 {
+				inImport = false
+			}
+		case inImport && importDepth == 0 && rt.kind != token.STRING &&
+			rt.kind != token.SEMICOLON && rt.kind != token.IDENT &&
+			rt.kind != token.PERIOD && rt.kind != token.COMMENT:
+			inImport = false
+		}
 		scope := ""
 		switch {
 		case rt.kind == token.COMMENT:
 			scope = "comment"
 		case rt.kind == token.STRING || rt.kind == token.CHAR:
-			scope = "string"
+			if inImport && rt.kind == token.STRING {
+				scope = "link"
+			} else {
+				scope = "string"
+			}
 		case rt.kind == token.INT || rt.kind == token.FLOAT || rt.kind == token.IMAG:
 			scope = "number"
 		case rt.kind.IsKeyword():
 			scope = "keyword"
 		case rt.kind == token.IDENT:
 			switch {
-			case goBuiltins[rt.lit]:
+			case goBuiltinTypes[rt.lit]:
+				scope = "builtinType"
+			case goBuiltinFuncs[rt.lit]:
 				scope = "builtin"
 			case rt.lit == "true" || rt.lit == "false" || rt.lit == "nil" || rt.lit == "iota":
 				scope = "constant"
@@ -80,6 +118,14 @@ func goSyntaxTokens(src string) []syntax.Token {
 				scope = "function"
 			case i > 0 && raw[i-1].kind == token.TYPE:
 				scope = "type"
+			case i+1 < len(raw) && raw[i+1].kind == token.COLON:
+				scope = "key"
+			case i > 0 && raw[i-1].kind == token.PERIOD:
+				scope = "property"
+			case i > 0 && raw[i-1].kind == token.VAR:
+				scope = "variable"
+			case i+1 < len(raw) && raw[i+1].kind == token.DEFINE:
+				scope = "variable"
 			case i+1 < len(raw) && raw[i+1].kind == token.LPAREN:
 				scope = "function"
 			}
@@ -107,14 +153,18 @@ func goSyntaxTokens(src string) []syntax.Token {
 }
 
 // runMarkers finds runnable lines: func main, TestXxx and BenchmarkXxx.
+// Benchmarks are tagged separately because they need `go test -bench`, not
+// `-run` (which matches no benchmark and silently passes).
 func runMarkers(src string) map[int]runMarker {
 	out := map[int]runMarker{}
-	re := regexp.MustCompile(`(?m)^func\s+(main|(Test|Benchmark)[A-Za-z0-9_]*)\s*\(`)
-	for _, m := range re.FindAllStringSubmatchIndex(src, -1) {
+	for _, m := range runMarkerRE.FindAllStringSubmatchIndex(src, -1) {
 		line := strings.Count(src[:m[0]], "\n")
 		name := src[m[2]:m[3]]
 		kind := "run"
-		if name != "main" {
+		switch {
+		case strings.HasPrefix(name, "Benchmark"):
+			kind = "bench"
+		case name != "main":
 			kind = "test"
 		}
 		out[line] = runMarker{Name: name, Kind: kind}
@@ -139,7 +189,16 @@ func goScanDiagnostics(src string) []scanDiagnostic {
 	var out []scanDiagnostic
 	var s scanner.Scanner
 	s.Init(file, []byte(src), func(pos token.Position, msg string) {
-		out = append(out, scanDiagnostic{Line: pos.Line, Col: pos.Column, Message: msg})
+		// token.Position.Column counts bytes, but every consumer of
+		// scanDiagnostic (caret placement, squiggle offsets, the problems
+		// drawer) works in rune columns. Convert against the reported line so
+		// an error after CJK text lands on the right character.
+		col := pos.Column
+		if pos.Offset >= 0 && pos.Offset <= len(src) {
+			lineStart := strings.LastIndexByte(src[:pos.Offset], '\n') + 1
+			col = utf8.RuneCountInString(src[lineStart:pos.Offset]) + 1
+		}
+		out = append(out, scanDiagnostic{Line: pos.Line, Col: col, Message: msg})
 	}, scanner.ScanComments)
 	for {
 		_, tok, _ := s.Scan()
@@ -147,6 +206,31 @@ func goScanDiagnostics(src string) []scanDiagnostic {
 			return out
 		}
 	}
+}
+
+// runeIndexTable maps every byte offset in src to the index of the rune that
+// starts at or before it. Building it once avoids the O(n²) prefix conversion
+// that made per-keystroke highlighting expensive on large files.
+func runeIndexTable(src string) []int {
+	table := make([]int, len(src)+1)
+	for i := range table {
+		table[i] = -1
+	}
+	runeIdx := 0
+	for i := range src {
+		table[i] = runeIdx
+		runeIdx++
+	}
+	table[len(src)] = runeIdx
+	last := 0
+	for i := range table {
+		if table[i] < 0 {
+			table[i] = last
+		} else {
+			last = table[i]
+		}
+	}
+	return table
 }
 
 func clampInt(v, lo, hi int) int {

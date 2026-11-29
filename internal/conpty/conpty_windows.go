@@ -84,6 +84,11 @@ type Session struct {
 // the timeout only protects Close from a wedged process.
 const closeGrace = 5 * time.Second
 
+// handleGrace bounds how long a teardown waits for an in-flight Read/Write to
+// leave a pipe handle. Pending I/O is cancelled first, so this only covers the
+// time the kernel needs to return from the aborted call.
+const handleGrace = time.Second
+
 // Start launches cfg.Command inside a new pseudo console.
 //
 // The returned Session must be closed by the caller. Start reports
@@ -104,9 +109,7 @@ func Start(cfg Config) (*Session, error) {
 	if err != nil {
 		return nil, err
 	}
-	argv := append([]string(nil), cfg.Command...)
-	argv[0] = exe
-	cmdLine, err := windows.UTF16FromString(buildCommandLine(argv))
+	cmdLine, err := windows.UTF16FromString(commandLine(cfg, exe))
 	if err != nil {
 		return nil, fmt.Errorf("conpty: encoding command line: %w", err)
 	}
@@ -311,12 +314,19 @@ func (s *Session) shutdownConsole() {
 	s.consoleOnce.Do(func() {
 		s.mu.Lock()
 		hpc, in := s.hpc, s.in
+		// Zeroing the handles under the lock makes every operation that has not
+		// started yet report ErrClosed, so only an operation already inside
+		// ReadFile/WriteFile can still be using the handle.
 		s.hpc, s.in = 0, 0
 		s.mu.Unlock()
 		if hpc != 0 {
 			closePseudoConsole(hpc)
 		}
-		closeHandle(in)
+		// A Write may be blocked inside WriteFile on this handle; cancelling and
+		// taking the write slot keeps the handle from being closed underneath
+		// it, which would be a use-after-close on a handle number the kernel is
+		// free to hand out again.
+		closeHandleWhileUsed(in, &s.writeMu, handleGrace)
 	})
 }
 
@@ -328,6 +338,10 @@ func (s *Session) Pid() int {
 // Read reads raw pseudo console output. The bytes are UTF-8 and may contain
 // VT/ANSI escape sequences. At end of stream Read returns io.EOF; on a closed
 // session it returns ErrClosed.
+//
+// Only one Read may run at a time (readMu), and the handle is snapshotted
+// after the lock is taken: Close zeroes it under Session.mu, so a Read either
+// sees a live handle for its whole ReadFile call or fails with ErrClosed.
 func (s *Session) Read(p []byte) (int, error) {
 	if len(p) == 0 {
 		return 0, nil
@@ -350,6 +364,7 @@ func (s *Session) Read(p []byte) (int, error) {
 	case isPipeGone(err):
 		return int(n), io.EOF
 	case errors.Is(err, windows.ERROR_OPERATION_ABORTED), errors.Is(err, windows.ERROR_INVALID_HANDLE):
+		// Cancelled by Close or the handle is already gone.
 		return int(n), ErrClosed
 	default:
 		return int(n), fmt.Errorf("conpty: reading pseudo console output: %w", err)
@@ -357,7 +372,9 @@ func (s *Session) Read(p []byte) (int, error) {
 }
 
 // Write writes keyboard input to the child's stdin. It returns io.ErrClosedPipe
-// when the child no longer reads input.
+// when the child no longer reads input. Like Read it snapshots the handle
+// under the write lock, so teardown (which zeroes the handle first) never
+// closes it while a WriteFile is in flight.
 func (s *Session) Write(p []byte) (int, error) {
 	if len(p) == 0 {
 		return 0, nil
@@ -427,14 +444,19 @@ func (s *Session) Wait() error {
 // a console host process is leaked; a later Wait reports an *ExitError with
 // code 1 in that case. Close is idempotent and returns nil.
 //
-// A Read that is blocked waiting for output is unblocked by tearing down the
-// pseudo console, but callers should normally drain the output (until io.EOF)
-// before calling Close so that buffered output is not lost.
+// A Read that is blocked waiting for output has its pending ReadFile cancelled
+// by tearing down the pseudo console and by CancelIoEx, so it returns instead
+// of keeping the output handle alive. Callers should normally drain the output
+// (until io.EOF) before calling Close so that buffered output is not lost.
 func (s *Session) Close() error {
 	s.closeOnce.Do(func() {
 		s.mu.Lock()
 		s.closed = true
-		proc := s.proc
+		proc, out := s.proc, s.out
+		// Drop the output handle from the struct first: a Read that has not
+		// entered ReadFile yet must see ErrClosed instead of grabbing a handle
+		// this Close is about to release.
+		s.out = 0
 		if proc != 0 {
 			// The reaper closes the process handle under the same lock, so the
 			// handle cannot be recycled while TerminateProcess uses it. Errors
@@ -455,13 +477,10 @@ func (s *Session) Close() error {
 		}
 
 		// Close the output read end last: in the normal case the reader has
-		// already drained the remaining output and seen io.EOF, so this does
-		// not race with a blocking ReadFile.
-		s.mu.Lock()
-		out := s.out
-		s.out = 0
-		s.mu.Unlock()
-		closeHandle(out)
+		// already drained the remaining output and seen io.EOF. closeHandleWhileUsed
+		// cancels a still pending ReadFile and waits (bounded) for the reader, so
+		// the handle is never closed while ReadFile is using it.
+		closeHandleWhileUsed(out, &s.readMu, handleGrace)
 	})
 	return nil
 }
@@ -539,4 +558,44 @@ func closeHandle(h windows.Handle) {
 	if h != 0 {
 		_ = windows.CloseHandle(h)
 	}
+}
+
+// cancelPendingIO best-effort aborts a ReadFile/WriteFile that is blocked on h.
+// The pipes are synchronous handles, for which CancelIoEx is only guaranteed to
+// work when the driver supports cancellation, so this is a backstop: tearing
+// down the pseudo console (which closes the write end of the output pipe) is
+// what reliably lets a blocked reader return. A handle without pending I/O
+// reports ERROR_NOT_FOUND, which is ignored here.
+func cancelPendingIO(h windows.Handle) {
+	if h == 0 {
+		return
+	}
+	_ = windows.CancelIoEx(h, nil)
+}
+
+// closeHandleWhileUsed closes h once no goroutine is inside a blocking call on
+// it any more. The caller must have removed h from the Session first (under
+// Session.mu) so that no new operation can pick it up; mu is the mutex that
+// serializes those calls (readMu or writeMu).
+//
+// Cancellation is retried while waiting: a ReadFile that started after the
+// first CancelIoEx would otherwise block this close indefinitely. If the
+// operation still does not return the handle is deliberately leaked, because
+// closing a handle that another goroutine may still be using is worse than
+// leaking one handle until the process exits.
+func closeHandleWhileUsed(h windows.Handle, mu *sync.Mutex, timeout time.Duration) {
+	if h == 0 {
+		return
+	}
+	deadline := time.Now().Add(timeout)
+	for !mu.TryLock() {
+		cancelPendingIO(h)
+		if time.Now().After(deadline) {
+			return
+		}
+		time.Sleep(time.Millisecond)
+	}
+	defer mu.Unlock()
+	cancelPendingIO(h)
+	closeHandle(h)
 }

@@ -62,6 +62,7 @@ func (a *App) logoMenuItems() []logoMenuItem {
 			a.closeAllOverlays()
 			a.showDrawer = true
 			a.drawerTab = 1
+			a.gitRequestRefresh()
 		}},
 		{"problems", "问题", "alert", func() {
 			a.closeAllOverlays()
@@ -87,6 +88,13 @@ func (a *App) logoMenuItems() []logoMenuItem {
 }
 
 func (a *App) closeAllOverlays() {
+	a.closeImportPopup()
+	a.closeTreeSubOverlays()
+	if a.showFind {
+		if tab := a.activeTab(); tab != nil {
+			tab.Editor.ClearDecorations("lumen.find")
+		}
+	}
 	a.showAbout = false
 	a.showTree = false
 	a.showPalette = false
@@ -96,6 +104,14 @@ func (a *App) closeAllOverlays() {
 	a.showWorkspace = false
 	a.showDrawer = false
 	a.showHover = false
+	a.findGoto = false
+	a.findMatches = nil
+	a.showFind = false
+	a.showCloseConfirm = false
+	a.showPicker = false
+	a.showRename = false
+	a.showDiff = false
+	a.showToolSetup = false
 }
 
 // logoMenuLayer draws the brand dropdown above everything else. The backdrop

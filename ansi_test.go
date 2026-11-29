@@ -209,6 +209,146 @@ func TestANSIScrollbackCap(t *testing.T) {
 	}
 }
 
+func TestANSIWideCharacterCells(t *testing.T) {
+	// A CJK ideograph occupies two cells: the rune plus a continuation cell.
+	s := feedScreen("中a")
+	line := s.lines[0]
+	if len(line) != 3 {
+		t.Fatalf("line length = %d, want 3 cells (中 = 2)", len(line))
+	}
+	if line[0].ch != '中' || line[0].cont {
+		t.Fatalf("cell 0 = %+v, want the wide lead", line[0])
+	}
+	if !line[1].cont || line[1].ch != 0 {
+		t.Fatalf("cell 1 = %+v, want the continuation cell", line[1])
+	}
+	if line[2].ch != 'a' || line[2].cont {
+		t.Fatalf("cell 2 = %+v, want 'a'", line[2])
+	}
+	if s.cursor != 3 {
+		t.Fatalf("cursor = %d, want 3", s.cursor)
+	}
+	// The continuation cell must not render (or print) as a phantom blank.
+	wantText(t, s, "中a")
+	runs := line.runs()
+	if len(runs) != 1 || runs[0].text != "中a" {
+		t.Fatalf("runs = %+v, want one run %q", runs, "中a")
+	}
+}
+
+func TestANSIWideCharacterColumnsAlign(t *testing.T) {
+	// The tab stop is computed on the cell grid, so a wide character advances
+	// it by two columns and the 'X' of both lines lands in the same column.
+	wantText(t, feedScreen("中\tX"), "中      X")
+	wantText(t, feedScreen("ab\tX"), "ab      X")
+	// Cursor moves count cells, so CSI 2C lands after the whole wide character
+	// (lead + continuation).
+	s := feedScreen("中\x1b[2Cx")
+	wantText(t, s, "中  x")
+	if s.cursor != 5 {
+		t.Fatalf("cursor = %d, want 5", s.cursor)
+	}
+}
+
+func TestANSIWideCharacterOverwrite(t *testing.T) {
+	// Overwriting the lead of a wide character must blank its continuation
+	// cell, otherwise the orphaned lead would still paint two columns.
+	s := feedScreen("中\rx")
+	wantText(t, s, "x")
+	if len(s.lines[0]) != 2 {
+		t.Fatalf("line = %+v, want the two wide cells replaced by one", s.lines[0])
+	}
+	// Erasing the tail of a line also drops the continuation cell.
+	s = feedScreen("中\x1b[1D\x1b[K")
+	wantText(t, s, "")
+}
+
+func TestANSICombiningMarkAttachesToBase(t *testing.T) {
+	// U+0301 COMBINING ACUTE ACCENT has zero width: it belongs to the cell of
+	// its base letter instead of taking a column of its own.
+	s := feedScreen("e\u0301x")
+	if line := s.lines[0]; len(line) != 2 {
+		t.Fatalf("line length = %d, want 2 (the accent is zero width)", len(line))
+	}
+	if got := s.Text(); got != "e\u0301x" {
+		t.Fatalf("text = %q, want %q", got, "e\u0301x")
+	}
+}
+
+func TestANSIClearResetsParserState(t *testing.T) {
+	// A Clear in the middle of a CSI sequence must drop the half-parsed
+	// sequence: without the reset the "m" would complete the SGR and the "b"
+	// would be the only text left.
+	s := feedScreen("a\x1b[31")
+	s.Clear()
+	s.Feed([]byte("mb"))
+	wantText(t, s, "mb")
+
+	// Clear also drops a partial UTF-8 sequence and the SGR style.
+	s = feedScreen("\x1b[31mred")
+	s.Clear()
+	s.Feed([]byte("plain"))
+	wantText(t, s, "plain")
+	if c := s.lines[0][0]; c.fg.A != 0 {
+		t.Fatalf("style after Clear fg = %v, want default", c.fg)
+	}
+}
+
+func TestANSICursorMoveClamping(t *testing.T) {
+	// CSI G is clamped to the screen: a program addressing column 300 on the
+	// default width must not stretch the line far past the viewport.
+	s := feedScreen("ab\x1b[200Gx")
+	if s.cursor != termDefaultCols {
+		t.Fatalf("cursor = %d, want the screen width %d", s.cursor, termDefaultCols)
+	}
+	if got := len(s.lines[0]); got != termDefaultCols {
+		t.Fatalf("line length = %d, want %d", got, termDefaultCols)
+	}
+	if got := s.lines[0][termDefaultCols-1].ch; got != 'x' {
+		t.Fatalf("last cell = %q, want 'x'", got)
+	}
+
+	// The same with an explicit narrow screen width.
+	s = newTermScreen(maxTermLines)
+	s.SetCols(10)
+	s.Feed([]byte("ab\x1b[200Gx"))
+	if len(s.lines[0]) != 10 || s.lines[0][9].ch != 'x' {
+		t.Fatalf("line = %q, want 10 cells ending in 'x'", s.lines[0].text())
+	}
+	// CSI C is clamped as well: a relative move may rest on the cell just past
+	// the last column, like the cursor of a terminal after a full line.
+	s = newTermScreen(maxTermLines)
+	s.SetCols(10)
+	s.Feed([]byte("ab\x1b[200C"))
+	if s.cursor != 10 {
+		t.Fatalf("cursor = %d, want the screen width 10", s.cursor)
+	}
+}
+
+func TestANSIScreenClearSequenceLeavesNoBlankLine(t *testing.T) {
+	// cmd.exe's "cls" is ESC[2J ESC[H: the cursor home must not append an
+	// extra blank line after the cleared screen.
+	s := feedScreen("old\r\n\x1b[2J\x1b[Hnew")
+	wantText(t, s, "new")
+	if s.Len() != 1 {
+		t.Fatalf("Len = %d, want 1 line after 2J/H", s.Len())
+	}
+	// ESC[H on a fresh screen (already empty and at column 0) is a no-op.
+	s = feedScreen("\x1b[H\x1b[Hx")
+	wantText(t, s, "x")
+	if s.Len() != 1 {
+		t.Fatalf("Len = %d, want 1 line", s.Len())
+	}
+}
+
+func TestANSIVerticalTabAndFormFeed(t *testing.T) {
+	// \v and \f both move to the next line, like \n.
+	wantText(t, feedScreen("a\vb\fc"), "a\nb\nc")
+	if got := feedScreen("a\vb\fc").Len(); got != 3 {
+		t.Fatalf("Len = %d, want 3", got)
+	}
+}
+
 func TestANSILongLineCap(t *testing.T) {
 	s := newTermScreen(maxTermLines)
 	s.Feed([]byte(strings.Repeat("x", maxTermCols+50)))

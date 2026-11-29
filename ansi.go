@@ -3,6 +3,7 @@ package main
 import (
 	"image/color"
 	"strings"
+	"unicode"
 	"unicode/utf8"
 )
 
@@ -10,7 +11,7 @@ import (
 // process printing a single enormous line cannot exhaust memory; the oldest
 // lines are dropped once maxTermLines is reached.
 const (
-	maxTermLines = 4000
+	maxTermLines = 1500
 	maxTermCols  = 1000
 	termTabWidth = 8
 )
@@ -48,10 +49,17 @@ type termStyle struct {
 
 // termCell is one character position of terminal output. A zero ch is treated
 // as a space, and a zero fg means "default foreground".
+//
+// A double-width character (CJK, fullwidth form, emoji) occupies two cells: the
+// lead cell holds the rune and the following cell is marked cont. cont cells
+// keep the column arithmetic honest, are skipped when the line is turned back
+// into text, and are never drawn as a blank of their own.
 type termCell struct {
 	ch   rune
+	comb string // combining marks that belong to ch (width-0 runes)
 	fg   color.NRGBA
 	bold bool
+	cont bool // continuation cell of a double-width character
 }
 
 // termLine is one row of styled output.
@@ -83,11 +91,17 @@ func (l termLine) text() string {
 	var b strings.Builder
 	b.Grow(last)
 	for _, c := range l[:last] {
-		if c.ch == 0 {
-			b.WriteByte(' ')
+		if c.cont {
+			// The lead cell of this double-width character already wrote the
+			// rune; the continuation would add a phantom column.
 			continue
 		}
-		b.WriteRune(c.ch)
+		if c.ch == 0 {
+			b.WriteByte(' ')
+		} else {
+			b.WriteRune(c.ch)
+		}
+		b.WriteString(c.comb)
 	}
 	return b.String()
 }
@@ -113,6 +127,10 @@ func (l termLine) runs() []termRun {
 		b.Reset()
 	}
 	for _, c := range l[:last] {
+		if c.cont {
+			// Drawn by the double-width glyph of the lead cell.
+			continue
+		}
 		ch := c.ch
 		if ch == 0 {
 			ch = ' '
@@ -124,6 +142,7 @@ func (l termLine) runs() []termRun {
 			cur = c
 		}
 		b.WriteRune(ch)
+		b.WriteString(c.comb)
 	}
 	flush()
 	return out
@@ -146,14 +165,22 @@ const (
 //
 // It is deliberately not a full VT emulator. It understands the sequences a
 // Windows console (ConPTY) and common command line tools emit: SGR, CR, LF,
-// TAB, BS, CSI K/J/C/D/G/H/f/X and OSC string skipping. Cursor addressing is
-// treated as "start a fresh line" because the pane only renders an append-only
-// scrollback with no cursor-addressed full screen mode.
+// TAB, BS, VT/FF, CSI K/J/C/D/G/H/f/X and OSC string skipping. Cursor
+// addressing is treated as "start a fresh line" because the pane only renders
+// an append-only scrollback with no cursor-addressed full screen mode.
 type termScreen struct {
 	lines  []termLine
 	cursor int
 	style  termStyle
 	max    int
+
+	// cols is the width of the screen in cells. Cursor moves are clamped to it
+	// so a stray "move to column 300" cannot pad a line far past the viewport.
+	cols int
+
+	// version changes whenever the scrollback changes, so a view can cache work
+	// derived from it (wrapped rows) and rebuild only on real output.
+	version uint64
 
 	state    ansiState
 	params   []int
@@ -170,7 +197,28 @@ func newTermScreen(max int) *termScreen {
 	if max < 1 {
 		max = maxTermLines
 	}
-	return &termScreen{lines: make([]termLine, 1), max: max}
+	return &termScreen{lines: make([]termLine, 1), max: max, cols: termDefaultCols}
+}
+
+// SetCols records the screen width used to clamp cursor moves. Values below 1
+// restore the default width.
+func (s *termScreen) SetCols(cols int) {
+	if cols < 1 {
+		cols = termDefaultCols
+	}
+	s.cols = cols
+}
+
+// screenCols returns the width cursor moves are clamped to.
+func (s *termScreen) screenCols() int {
+	cols := s.cols
+	if cols < 1 {
+		cols = termDefaultCols
+	}
+	if cols > maxTermCols {
+		cols = maxTermCols
+	}
+	return cols
 }
 
 // Text returns the scrollback as plain text, one line per entry, with trailing
@@ -190,11 +238,22 @@ func (s *termScreen) Text() string {
 func (s *termScreen) Len() int { return len(s.lines) }
 
 // Clear removes all scrollback and resets the parser style.
+//
+// The parser state is reset too: a Clear can arrive in the middle of a chunk
+// (CSI 2J), and a half-parsed CSI left behind would swallow the next line of
+// output.
 func (s *termScreen) Clear() {
 	s.lines = s.lines[:0]
 	s.lines = append(s.lines, termLine{})
 	s.cursor = 0
 	s.style = termStyle{}
+	s.state = ansiGround
+	s.params = s.params[:0]
+	s.cur = 0
+	s.hasParam = false
+	s.private = false
+	s.pending = s.pending[:0]
+	s.version++
 }
 
 // AddSpans appends one styled line to the scrollback. It starts a new line
@@ -206,15 +265,30 @@ func (s *termScreen) AddSpans(spans ...termSpan) {
 	}
 	line := make(termLine, 0, 64)
 	for _, sp := range spans {
-		for _, r := range sp.text {
-			if len(line) >= maxTermCols {
-				break
-			}
-			line = append(line, termCell{ch: r, fg: sp.fg, bold: sp.bold})
+		line = appendSpan(line, sp)
+		if len(line) >= maxTermCols {
+			break
 		}
 	}
 	s.lines[len(s.lines)-1] = line
 	s.cursor = len(line)
+	s.version++
+}
+
+// appendSpan copies sp into line, reserving the continuation cell of every
+// double-width rune so later column arithmetic (and the view's line wrapping)
+// stays aligned. It stops at the scrollback line cap.
+func appendSpan(line termLine, sp termSpan) termLine {
+	for _, r := range sp.text {
+		if len(line) >= maxTermCols {
+			break
+		}
+		line = append(line, termCell{ch: r, fg: sp.fg, bold: sp.bold})
+		if runeCellWidth(r) == 2 && len(line) < maxTermCols {
+			line = append(line, termCell{fg: sp.fg, bold: sp.bold, cont: true})
+		}
+	}
+	return line
 }
 
 // AddLine appends one unstyled scrollback line.
@@ -224,6 +298,9 @@ func (s *termScreen) AddLine(text string) { s.AddSpans(termSpan{text: text}) }
 // of data are carried over to the next call, so callers can pass arbitrary
 // chunk boundaries (PTY reads).
 func (s *termScreen) Feed(data []byte) {
+	if len(data) == 0 {
+		return
+	}
 	if len(s.pending) > 0 {
 		merged := make([]byte, 0, len(s.pending)+len(data))
 		merged = append(merged, s.pending...)
@@ -231,6 +308,7 @@ func (s *termScreen) Feed(data []byte) {
 		s.pending = s.pending[:0]
 		data = merged
 	}
+	s.version++
 	for len(data) > 0 {
 		if s.state != ansiGround {
 			b := data[0]
@@ -267,7 +345,9 @@ func (s *termScreen) feedGround(b byte) {
 		s.beginEscape()
 	case '\r':
 		s.cursor = 0
-	case '\n':
+	case '\n', '\v', '\f':
+		// VT (^K) and FF (^L) both mean "next line" on a terminal; tools that
+		// paginate output emit FF instead of CR LF pairs.
 		s.newline()
 	case '\t':
 		s.moveCursor((s.cursor/termTabWidth + 1) * termTabWidth)
@@ -366,21 +446,19 @@ func (s *termScreen) handleCSI(final byte) {
 			s.cursor = 0
 		}
 	case 'G':
-		n := s.param(0, 1) - 1
-		if n < 0 {
-			n = 0
-		}
-		if n > s.cursor {
-			s.padTo(n)
-		}
-		s.cursor = n
+		s.setCursorColumn(s.param(0, 1) - 1)
 	case 'H', 'f':
 		// Cursor addressing outside the append-only scrollback model: start a
 		// fresh line (cmd.exe emits ESC[H after clearing the screen) and honour
 		// the column when one is given.
-		s.newline()
-		if col := s.param(1, 0); col > 0 {
-			s.moveCursor(col - 1)
+		if len(s.lines[len(s.lines)-1]) > 0 {
+			s.newline()
+		}
+		s.cursor = 0
+		if len(s.params) > 1 {
+			// Param 0 is the row, which the append-only model ignores; param 1
+			// is the column.
+			s.setCursorColumn(s.params[1] - 1)
 		}
 	case 'X':
 		s.eraseChars(s.param(0, 1))
@@ -442,10 +520,21 @@ func (s *termScreen) eraseLine(mode int) {
 	switch mode {
 	case 0:
 		if s.cursor < len(line) {
-			s.lines[idx] = line[:s.cursor]
+			cut := s.cursor
+			// Cutting between the halves of a double-width character would leave
+			// a lead cell that still paints two columns: drop it as well.
+			if cut > 0 && line[cut].cont {
+				cut--
+			}
+			s.lines[idx] = line[:cut]
 		}
 	case 1:
 		end := s.cursor + 1
+		if end < len(line) && line[end].cont {
+			// Blank both halves of a double-width character rather than leaving
+			// a continuation cell without its lead.
+			end++
+		}
 		if end > len(line) {
 			end = len(line)
 		}
@@ -478,6 +567,11 @@ func (s *termScreen) eraseDisplay(mode int) {
 func (s *termScreen) newline() {
 	s.lines = append(s.lines, termLine{})
 	if over := len(s.lines) - s.max; over > 0 {
+		// Drop in batches so a full scrollback does not shift the whole
+		// slice on every newline (amortised O(1) instead of O(n)).
+		if s.max > 128 && over < 128 {
+			over = 128
+		}
 		s.lines = append(s.lines[:0], s.lines[over:]...)
 	}
 	s.cursor = 0
@@ -494,13 +588,16 @@ func (s *termScreen) padTo(n int) {
 }
 
 // moveCursor moves the cursor to column n, padding with spaces when moving
-// right past the end of the line.
+// right past the end of the line. n is clamped to the screen width: a program
+// that addresses column 300 on an 80 column console must not stretch a line
+// far past the viewport. n may name the cell just past the last column (the
+// resting place of a cursor after a full line).
 func (s *termScreen) moveCursor(n int) {
 	if n < 0 {
 		n = 0
 	}
-	if n > maxTermCols {
-		n = maxTermCols
+	if limit := s.screenCols(); n > limit {
+		n = limit
 	}
 	if n > s.cursor {
 		s.padTo(n)
@@ -508,10 +605,27 @@ func (s *termScreen) moveCursor(n int) {
 	s.cursor = n
 }
 
+// setCursorColumn moves the cursor to absolute column n (zero based), clamped
+// to the last cell of the screen. Absolute addressing cannot name the cell
+// past the line end the way a relative move can.
+func (s *termScreen) setCursorColumn(n int) {
+	if limit := s.screenCols() - 1; n > limit {
+		n = limit
+	}
+	s.moveCursor(n)
+}
+
 // putRune writes one rune at the cursor and advances it, overwriting existing
-// cells like a real terminal in non-insert mode.
+// cells like a real terminal in non-insert mode. Double-width runes advance by
+// two cells and leave a continuation cell behind; width-0 runes (combining
+// marks) are attached to the preceding character.
 func (s *termScreen) putRune(r rune) {
 	if r == '\ufeff' { // UTF-8 BOM from redirected Windows tools
+		return
+	}
+	width := runeCellWidth(r)
+	if width == 0 {
+		s.attachRune(r)
 		return
 	}
 	idx := len(s.lines) - 1
@@ -520,16 +634,102 @@ func (s *termScreen) putRune(r rune) {
 		s.padTo(s.cursor)
 		line = s.lines[idx]
 	}
+	// Overwriting one half of a double-width character would leave an orphaned
+	// lead cell that renders two columns wide: blank the other half first.
+	breakWide(line, s.cursor)
 	cell := termCell{ch: r, fg: s.style.fg, bold: s.style.bold}
 	if s.cursor < len(line) {
 		line[s.cursor] = cell
 	} else if s.cursor < maxTermCols {
 		line = append(line, cell)
+	} else {
+		s.lines[idx] = line
+		return
+	}
+	if width == 2 && s.cursor+1 < maxTermCols {
+		cont := termCell{fg: s.style.fg, bold: s.style.bold, cont: true}
+		if s.cursor+1 < len(line) {
+			line[s.cursor+1] = cont
+		} else {
+			line = append(line, cont)
+		}
+		s.lines[idx] = line
+		s.cursor += 2
+		if s.cursor > maxTermCols {
+			s.cursor = maxTermCols
+		}
+		return
 	}
 	s.lines[idx] = line
 	if s.cursor < maxTermCols {
 		s.cursor++
 	}
+}
+
+// attachRune appends a width-0 rune (a combining mark) to the character before
+// the cursor so an accent stays over its base letter instead of taking a
+// column of its own.
+func (s *termScreen) attachRune(r rune) {
+	line := s.lines[len(s.lines)-1]
+	pos := s.cursor - 1
+	if pos >= len(line) {
+		pos = len(line) - 1
+	}
+	if pos < 0 {
+		return
+	}
+	if line[pos].cont && pos > 0 {
+		pos--
+	}
+	line[pos].comb += string(r)
+}
+
+// breakWide blanks the other half of a double-width character that pos is about
+// to overwrite, so no row can keep a lead cell without its continuation.
+func breakWide(line termLine, pos int) {
+	if pos < 0 || pos >= len(line) {
+		return
+	}
+	if line[pos].cont {
+		if pos > 0 {
+			line[pos-1] = termCell{ch: ' '}
+		}
+		return
+	}
+	if pos+1 < len(line) && line[pos+1].cont {
+		line[pos+1] = termCell{ch: ' '}
+	}
+}
+
+// runeCellWidth returns how many cells r occupies: 2 for East Asian wide and
+// fullwidth characters (and emoji), 0 for combining marks and invisible
+// format characters, 1 otherwise. This is the wcwidth rule terminals use and
+// what keeps columns of mixed ASCII/CJK output aligned.
+func runeCellWidth(r rune) int {
+	if r < 0x20 || r == 0x7f {
+		return 0
+	}
+	if unicode.Is(unicode.Mn, r) || unicode.Is(unicode.Me, r) || unicode.Is(unicode.Cf, r) {
+		return 0
+	}
+	switch {
+	case r >= 0x1100 && r <= 0x115f, // Hangul Jamo initial consonants
+		r == 0x2329 || r == 0x232a,   // angle brackets
+		r >= 0x2e80 && r <= 0xa4cf,   // CJK radicals, kana, ideographs, Yi
+		r >= 0xa960 && r <= 0xa97f,   // Hangul Jamo extended A
+		r >= 0xac00 && r <= 0xd7a3,   // Hangul syllables
+		r >= 0xf900 && r <= 0xfaff,   // CJK compatibility ideographs
+		r >= 0xfe10 && r <= 0xfe19,   // vertical forms
+		r >= 0xfe30 && r <= 0xfe6f,   // CJK compatibility forms
+		r >= 0xff00 && r <= 0xff60,   // fullwidth forms
+		r >= 0xffe0 && r <= 0xffe6,   // fullwidth signs
+		r >= 0x1f300 && r <= 0x1f64f, // emoji
+		r >= 0x1f680 && r <= 0x1f6ff, // transport emoji
+		r >= 0x1f900 && r <= 0x1f9ff, // supplemental emoji
+		r >= 0x20000 && r <= 0x3fffd: // CJK extensions B and later
+		return 2
+	}
+	return 1
 }
 
 // eraseChars implements CSI X: overwrite n cells at the cursor with blanks.

@@ -10,15 +10,16 @@
 //	dbg := newDebugController()
 //	dbg.SetOnEvent(func(ev string) { win.Invalidate() }) // must be cheap
 //	go func() { _ = dbg.Start(programDir, settings.DlvPath) }()
-//	// per frame:
+//	// per frame (also while the debug panel is closed):
 //	snap := dbg.Snapshot()
-//	// when a stop event arrives, refresh the stack from a goroutine:
-//	go func() { _ = dbg.Refresh(context.Background(), snap.ThreadID) }()
+//	dbg.RequestRefresh() // schedules at most one background refresh + backoff
 //
 // All methods that talk to the adapter are synchronous and must therefore be
 // called from a goroutine rather than directly from a Gio frame. Snapshot,
-// Running, Started, Status and Breakpoints only take a mutex and are safe to
-// call on the frame goroutine.
+// Running, Started, Status, RequestRefresh and the Breakpoint* queries only
+// take a mutex and are safe to call on the frame goroutine. ToggleBreakpoint
+// updates local state immediately and syncs the adapter from its own
+// goroutine.
 package main
 
 import (
@@ -35,6 +36,10 @@ import (
 	"sync"
 	"syscall"
 	"time"
+	"unicode/utf8"
+	"unsafe"
+
+	"golang.org/x/sys/windows"
 
 	"lumen/internal/dap"
 )
@@ -66,11 +71,29 @@ const (
 	debugLogCap = 8 << 10
 	// debugEventCap bounds the LastEvent string kept in the snapshot.
 	debugEventCap = 240
+	// debugRefreshTimeout bounds one asynchronous stop refresh. Keeping it
+	// short prevents a wedged adapter from pinning the refresh goroutine; the
+	// scheduler retries the same generation with exponential backoff.
+	debugRefreshTimeout = 5 * time.Second
+	// debugRefreshBackoffBase and debugRefreshBackoffCap grow the retry delay
+	// after a failed refresh so a stop with a broken adapter does not reissue
+	// the stack/scopes/variables requests at frame rate.
+	debugRefreshBackoffBase = 500 * time.Millisecond
+	debugRefreshBackoffCap  = 8 * time.Second
+	// debugBreakpointIssuesCap bounds the breakpoint warning list copied into
+	// each snapshot.
+	debugBreakpointIssuesCap = 8
 )
 
 // ErrDebugNotStarted is returned by session operations that need a live DAP
 // connection while none is established.
 var ErrDebugNotStarted = errors.New("debug: 调试会话未启动")
+
+// errDebugRefreshSuperseded marks a refresh that was overtaken by a new stop or
+// a new frame selection while its requests were in flight. It is internal: the
+// scheduler silently retries it for the newer generation instead of showing it
+// as a failure.
+var errDebugRefreshSuperseded = errors.New("debug: refresh superseded")
 
 // Status strings exposed through Status() and the snapshot.
 const (
@@ -87,6 +110,9 @@ const (
 // after the UI frame that produced it. Slices and maps are deep copies; the
 // UI may freely mutate them.
 type debugSnapshot struct {
+	// Started reports whether a session exists (from Start until Stop);
+	// it stays true after the debuggee exits.
+	Started bool
 	// Running reports whether the debuggee is executing (not stopped).
 	Running bool
 	// Stopped reports whether the debuggee is paused at a stop event.
@@ -96,13 +122,27 @@ type debugSnapshot struct {
 	Reason string
 	// ThreadID is the thread selected by the last stop event (0 if unknown).
 	ThreadID int
+	// SelectedFrame is the index into Frames whose scopes are shown. A new
+	// stop resets it to 0 (the innermost frame).
+	SelectedFrame int
 	// Frames is the last call stack fetched for ThreadID (innermost first).
 	Frames []dap.StackFrame
-	// Scopes is the last scope list fetched for Frames[0].
+	// Scopes is the last scope list fetched for the selected frame.
 	Scopes []dap.Scope
 	// Variables maps a scope/variable reference to the last values fetched
 	// for it. It is nil when nothing has been fetched yet.
 	Variables map[int][]dap.Variable
+	// RefreshError is the last stop-refresh failure that has not been
+	// resolved yet (empty once a refresh for the current stop succeeds). The
+	// UI shows it in the variables pane and keeps retrying with backoff.
+	RefreshError string
+	// RefreshDone reports that the current stop's stack, scopes and variables
+	// have been fetched successfully, so the panes can distinguish "still
+	// loading" from "nothing to show".
+	RefreshDone bool
+	// BreakpointIssues lists breakpoints the adapter rejected or could not
+	// verify, so the debug panel can surface the adapter's messages.
+	BreakpointIssues []debugBreakpointIssue
 	// Status is a short human-readable status line for the status bar.
 	Status string
 	// LastEvent is a short description of the most recent debug event.
@@ -111,6 +151,64 @@ type debugSnapshot struct {
 	Exited bool
 	// ExitCode is the debuggee exit code once Exited is true.
 	ExitCode int
+}
+
+// debugGeneration identifies one stopped state of one session. Fetched debug
+// data is valid only while both ids are unchanged; the stop epoch is bumped by
+// every event that invalidates frames/scopes/variables (stop, continue, exit,
+// terminate, disconnect), so an in-flight refresh from an older stop can never
+// overwrite the newer stop's data.
+type debugGeneration struct {
+	session uint64
+	stop    uint64
+}
+
+// debugBreakpoint is the local bookkeeping for one breakpoint: the user's
+// intent (the map key line) plus what the adapter reported for it.
+type debugBreakpoint struct {
+	// ID is the adapter's breakpoint id (0 until the adapter reports one).
+	ID int
+	// Verified is true once the adapter confirmed the breakpoint.
+	Verified bool
+	// Line is the source line the adapter resolved the breakpoint to
+	// (0 when it has not answered yet). It can differ from the requested
+	// line, e.g. when code starts on the next line.
+	Line int
+	// Message is the adapter's warning/error text for an unverified
+	// breakpoint, or the local sync error when the request itself failed.
+	Message string
+	// Synced reports that the adapter answered for this breakpoint. A
+	// breakpoint that was never sent, or whose sync is still in flight, is
+	// "pending" and rendered like a normal breakpoint.
+	Synced bool
+}
+
+// debugBreakpointIssue is one breakpoint warning surfaced by Snapshot.
+type debugBreakpointIssue struct {
+	Path    string
+	Line    int
+	Message string
+}
+
+// debugRefreshState schedules the asynchronous refresh of the current stop.
+// It remembers the generation and thread that were requested so the frame
+// loop cannot spawn a second refresh for the same stop, and applies
+// exponential backoff to failures instead of retrying at frame rate.
+type debugRefreshState struct {
+	// inFlight counts running refresh goroutines per generation. Old
+	// generations are kept until their goroutine observes the cancellation:
+	// they must not clear the new generation's in-flight marker.
+	inFlight map[debugGeneration]int
+	// attempts is the number of consecutive failed refreshes for the current
+	// generation, used to compute nextTry.
+	attempts int
+	// nextTry is the earliest time a retry may start (zero means now).
+	nextTry time.Time
+	// ok is true once the current generation's frames, scopes and variables
+	// were fetched successfully; no further automatic refresh is needed.
+	ok bool
+	// err is the last refresh failure, kept for the variables pane.
+	err string
 }
 
 // debugController starts and drives a `dlv dap` session for the editor.
@@ -122,14 +220,20 @@ type debugSnapshot struct {
 type debugController struct {
 	mu sync.Mutex
 
-	cli  *dap.Client   // live DAP connection, nil when not connected
-	cmd  *exec.Cmd     // adapter process, nil once it has been reaped
-	done chan struct{} // closed when the adapter process exits
+	cli  *dap.Client    // live DAP connection, nil when not connected
+	cmd  *exec.Cmd      // adapter process, nil once it has been reaped
+	done chan struct{}  // closed when the adapter process exits
+	job  windows.Handle // kill-on-close job holding the adapter process tree
 
 	// session increments whenever a session starts or stops. Goroutines spawned
 	// for an older session compare it before touching state, so late events from
 	// a dying session cannot corrupt a fresh one.
 	session uint64
+	// stopEpoch increments on every event that invalidates fetched frames,
+	// scopes and variables. Together with session it forms the generation that
+	// refresh goroutines capture before their requests and compare before
+	// storing the results.
+	stopEpoch uint64
 	// closing is true while Stop or a failed Start tears the session down.
 	closing bool
 
@@ -146,10 +250,33 @@ type debugController struct {
 	frames    []dap.StackFrame
 	scopes    []dap.Scope
 	variables map[int][]dap.Variable
+	// selected is the index into frames whose scopes are shown.
+	selected int
+	// scopesFrame is the frame id the current scopes/variables belong to
+	// (0 when no scopes have been stored); it keeps a late scopes response
+	// for a previously selected frame from overwriting the new one.
+	scopesFrame int
 
-	// breakpoints is the UI's breakpoint set, keyed by cleaned source path.
-	// It survives sessions; Start reapplies it to the adapter.
-	breakpoints map[string]map[int]bool
+	// refresh schedules and backs off the asynchronous stop refresh.
+	refresh debugRefreshState
+
+	// breakpoints is the UI's breakpoint set, keyed by cleaned source path, with
+	// the adapter verification state for each requested line. It survives
+	// sessions; Start reapplies it to the adapter.
+	breakpoints map[string]map[int]debugBreakpoint
+	// bpSync increments on every local breakpoint mutation of a file. Async
+	// sync responses compare it so a slow request cannot overwrite a newer
+	// local edit's verification state.
+	bpSync map[string]uint64
+	// bpErr is the last breakpoint sync transport error, emptied by the next
+	// successful sync.
+	bpErr string
+
+	// launchArgs/launchEnv are passed to the next Start's launch request; they
+	// are empty by default so the debuggee inherits the adapter's environment
+	// and gets no program arguments.
+	launchArgs []string
+	launchEnv  map[string]string
 
 	onEvent func(string)
 }
@@ -159,7 +286,11 @@ func newDebugController() *debugController {
 	return &debugController{
 		status:      debugStatusIdle,
 		variables:   make(map[int][]dap.Variable),
-		breakpoints: make(map[string]map[int]bool),
+		breakpoints: make(map[string]map[int]debugBreakpoint),
+		bpSync:      make(map[string]uint64),
+		refresh: debugRefreshState{
+			inFlight: make(map[debugGeneration]int),
+		},
 	}
 }
 
@@ -178,6 +309,7 @@ func newDebugController() *debugController {
 //	"terminated"
 //	"output:<debuggee output>"  (the payload may span multiple lines)
 //	"breakpoint"
+//	"refreshed"  (an asynchronous stop refresh finished; redraw)
 //	"disconnected"
 func (c *debugController) SetOnEvent(fn func(string)) {
 	c.mu.Lock()
@@ -232,6 +364,10 @@ func (c *debugController) Start(programDir, dlvPath string) error {
 	c.frames = nil
 	c.scopes = nil
 	c.variables = make(map[int][]dap.Variable)
+	c.selected = 0
+	c.scopesFrame = 0
+	c.invalidateStopsLocked()
+	c.resetBreakpointVerificationLocked()
 	c.status = debugStatusStarting
 	c.lastEvt = ""
 	c.mu.Unlock()
@@ -255,11 +391,10 @@ func (c *debugController) Start(programDir, dlvPath string) error {
 	if err := cmd.Start(); err != nil {
 		return c.failStart(session, fmt.Errorf("debug: 启动 dlv 失败（%s）: %w", dlv, err))
 	}
+	// Reap the adapter from the moment it exists: if the session is torn down
+	// while the handshake is still running, nobody else owns a cmd reference
+	// yet and Stop cannot wait for it.
 	procDone := make(chan struct{})
-	c.mu.Lock()
-	c.cmd = cmd
-	c.done = procDone
-	c.mu.Unlock()
 	go func() {
 		_ = cmd.Wait()
 		close(procDone)
@@ -270,6 +405,29 @@ func (c *debugController) Start(programDir, dlvPath string) error {
 		}
 		c.mu.Unlock()
 	}()
+
+	// Put dlv and every process it spawns (the compiled __debug_bin*.exe
+	// debuggee) into a kill-on-close job, so a failed disconnect cannot leave
+	// the debuggee running after we kill the adapter.
+	job := debugNewKillJob(cmd)
+
+	c.mu.Lock()
+	// Stop may have run while the adapter was starting (started was already
+	// true). Register the process only when the session still wants it;
+	// otherwise the killer below is the only owner and Stop does not have to
+	// know about it.
+	stale := c.session != session || c.closing
+	if !stale {
+		c.cmd = cmd
+		c.done = procDone
+		c.job = job
+	}
+	c.mu.Unlock()
+	if stale {
+		debugTerminateProcessTree(cmd, job)
+		debugWaitProc(procDone, debugKillWait)
+		return c.failStart(session, errors.New("debug: 启动被取消"))
+	}
 
 	cli, err := debugDialAdapter(addr, procDone, debugDialWait, logs.String)
 	if err != nil {
@@ -297,13 +455,7 @@ func (c *debugController) Start(programDir, dlvPath string) error {
 	// Delve's DAP server does not accept the VS Code Go extension's "auto"
 	// launch mode; debugResolveLaunchTarget already mapped the target onto the
 	// equivalent "debug" or "exec" mode it does understand.
-	launchArgs := map[string]any{
-		"mode":        mode,
-		"program":     program,
-		"cwd":         workDir,
-		"outputMode":  "remote",
-		"stopOnEntry": false,
-	}
+	launchArgs := c.launchArguments(program, workDir, mode)
 	launchCtx, cancelLaunch := context.WithTimeout(context.Background(), debugLaunchWait)
 	_, err = cli.Launch(launchCtx, launchArgs)
 	cancelLaunch()
@@ -347,13 +499,23 @@ func (c *debugController) Start(programDir, dlvPath string) error {
 func (c *debugController) Stop() error {
 	c.mu.Lock()
 	if !c.started && c.cli == nil && c.cmd == nil {
+		// A job may survive a crashed adapter whose cmd has already been
+		// reaped; close it so a stray debuggee does not outlive the session.
+		job := c.detachJobLocked()
+		c.resetSessionStateLocked()
+		c.resetBreakpointVerificationLocked()
 		c.status = debugStatusIdle
 		c.mu.Unlock()
+		if job != 0 {
+			_ = windows.CloseHandle(job)
+		}
 		return nil
 	}
+	session := c.session
 	cli := c.cli
 	cmd := c.cmd
 	done := c.done
+	job := c.detachJobLocked()
 	c.closing = true
 	c.status = debugStatusStopping
 	c.mu.Unlock()
@@ -370,30 +532,34 @@ func (c *debugController) Stop() error {
 		_ = cli.Close()
 	}
 	if cmd != nil {
-		if !debugWaitProc(done, debugProcWait) && cmd.Process != nil {
-			_ = cmd.Process.Kill()
+		if !debugWaitProc(done, debugProcWait) {
+			// The adapter ignored or never received the disconnect. Kill the
+			// whole tree: closing the job object also terminates the compiled
+			// debuggee, which a plain cmd.Process.Kill would leave running.
+			debugTerminateProcessTree(cmd, job)
+			job = 0 // consumed by debugTerminateProcessTree
 			debugWaitProc(done, debugKillWait)
 		}
 	}
+	if job != 0 {
+		// Disconnect succeeded but the adapter may have left the debuggee
+		// behind; the job is the last ownership anchor for the tree.
+		_ = windows.CloseHandle(job)
+	}
 
 	c.mu.Lock()
-	c.session++ // ignore any late event from the session that just ended
+	if c.session == session {
+		c.session++ // ignore any late event from the session that just ended
+	}
 	c.cli = nil
 	c.cmd = nil
 	c.done = nil
+	c.job = 0
 	c.started = false
 	c.closing = false
-	c.running = false
-	c.stopped = false
-	c.exited = false
-	c.exitCode = 0
-	c.reason = ""
-	c.threadID = 0
-	c.frames = nil
-	c.scopes = nil
-	c.variables = make(map[int][]dap.Variable)
+	c.resetSessionStateLocked()
+	c.resetBreakpointVerificationLocked()
 	c.status = debugStatusIdle
-	c.lastEvt = ""
 	c.mu.Unlock()
 	return firstErr
 }
@@ -426,15 +592,23 @@ func (c *debugController) Status() string {
 func (c *debugController) Snapshot() debugSnapshot {
 	c.mu.Lock()
 	defer c.mu.Unlock()
+	selected := c.selected
+	if selected < 0 || selected >= len(c.frames) {
+		selected = 0
+	}
 	snap := debugSnapshot{
-		Running:   c.running,
-		Stopped:   c.stopped,
-		Reason:    c.reason,
-		ThreadID:  c.threadID,
-		Status:    c.status,
-		LastEvent: c.lastEvt,
-		Exited:    c.exited,
-		ExitCode:  c.exitCode,
+		Started:       c.started,
+		Running:       c.running,
+		Stopped:       c.stopped,
+		Reason:        c.reason,
+		ThreadID:      c.threadID,
+		SelectedFrame: selected,
+		Status:        c.status,
+		LastEvent:     c.lastEvt,
+		Exited:        c.exited,
+		ExitCode:      c.exitCode,
+		RefreshError:  c.refresh.err,
+		RefreshDone:   c.refresh.ok,
 	}
 	if len(c.frames) > 0 {
 		snap.Frames = append([]dap.StackFrame(nil), c.frames...)
@@ -452,16 +626,103 @@ func (c *debugController) Snapshot() debugSnapshot {
 			snap.Variables[ref] = append([]dap.Variable(nil), vars...)
 		}
 	}
+	snap.BreakpointIssues = c.breakpointIssuesLocked()
 	return snap
+}
+
+// StoppedLineFor is a cheap gutter query: unlike Snapshot it copies no frames
+// or variables, so rendering one row per visible line does not deep-copy the
+// entire debugger state every frame. The returned line is 0-based and belongs
+// to the currently selected frame; editors with folds must map it back to
+// display coordinates with Tab.debugDisplayLine.
+func (c *debugController) StoppedLineFor(path string) int {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if !c.stopped || len(c.frames) == 0 {
+		return -1
+	}
+	fr, ok := c.selectedFrameLocked()
+	if !ok || fr.Line <= 0 || !samePath(fr.Source.Path, path) {
+		return -1
+	}
+	return fr.Line - 1
+}
+
+// HasBreakpointAt is the allocation-free counterpart to Breakpoints(). line is
+// 0-based, like the editor gutter rows.
+func (c *debugController) HasBreakpointAt(path string, line int) bool {
+	file := debugNormalizeSource(path)
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	_, ok := c.breakpoints[file][line+1]
+	return ok
+}
+
+// BreakpointVerifiedAt reports whether the adapter verified the breakpoint at
+// the 0-based line. It is false for pending breakpoints and for local-only
+// breakpoints that have no session yet.
+func (c *debugController) BreakpointVerifiedAt(path string, line int) bool {
+	b, ok := c.breakpointAt(path, line)
+	return ok && b.Synced && b.Verified
+}
+
+// BreakpointUnverifiedAt reports whether the adapter explicitly rejected the
+// breakpoint at the 0-based line (typically "no code at line N"). The gutter
+// can draw a hollow dot or warning marker for these.
+func (c *debugController) BreakpointUnverifiedAt(path string, line int) bool {
+	b, ok := c.breakpointAt(path, line)
+	return ok && b.Synced && !b.Verified
+}
+
+// BreakpointResolvedLineAt returns the 0-based source line the adapter resolved
+// the breakpoint to, falling back to the requested line. Editors use it to draw
+// the marker where the code actually starts when Delve moved it.
+func (c *debugController) BreakpointResolvedLineAt(path string, line int) int {
+	b, ok := c.breakpointAt(path, line)
+	if !ok || b.Line <= 0 {
+		return line
+	}
+	return b.Line - 1
+}
+
+// BreakpointMessageAt returns the adapter warning/error text for the 0-based
+// line, if there is one.
+func (c *debugController) BreakpointMessageAt(path string, line int) (string, bool) {
+	b, ok := c.breakpointAt(path, line)
+	if !ok || b.Message == "" {
+		return "", false
+	}
+	return b.Message, true
+}
+
+// LastBreakpointError returns the last transport failure of a breakpoint sync,
+// or "" when the last sync succeeded. It lets the UI warn without blocking on
+// the adapter.
+func (c *debugController) LastBreakpointError() string {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return c.bpErr
+}
+
+// breakpointAt is the shared lookup for the query helpers above.
+func (c *debugController) breakpointAt(path string, line int) (debugBreakpoint, bool) {
+	file := debugNormalizeSource(path)
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	b, ok := c.breakpoints[file][line+1]
+	return b, ok
 }
 
 // --- breakpoints ----------------------------------------------------------
 
-// ToggleBreakpoint flips the breakpoint at file:line (1-based) and syncs the
-// file's breakpoint set to the adapter when a session is live. It reports the
-// new local state. Syncing is a local TCP round-trip, so callers should invoke
-// it from a goroutine; before Start the change is only recorded locally and is
-// applied by Start.
+// ToggleBreakpoint flips the breakpoint at file:line (1-based) and reports the
+// new local state. The local edit is applied immediately and is authoritative
+// for the UI; when a session is live the adapter is synced on a background
+// goroutine, so this never blocks. F9 and the gutter are handled on the Gio
+// frame goroutine, and a synchronous round trip there freezes the editor while
+// Delve halts the debuggee to apply breakpoints.
+//
+// Before Start the change is only recorded locally and is applied by Start.
 func (c *debugController) ToggleBreakpoint(file string, line int) (bool, error) {
 	file = debugNormalizeSource(file)
 	if file == "" || line <= 0 {
@@ -471,28 +732,32 @@ func (c *debugController) ToggleBreakpoint(file string, line int) (bool, error) 
 	c.mu.Lock()
 	set := c.breakpoints[file]
 	if set == nil {
-		set = make(map[int]bool)
+		set = make(map[int]debugBreakpoint)
 		c.breakpoints[file] = set
 	}
-	on := !set[line]
+	_, exists := set[line]
+	on := !exists
 	if on {
-		set[line] = true
+		set[line] = debugBreakpoint{}
 	} else {
 		delete(set, line)
 		if len(set) == 0 {
 			delete(c.breakpoints, file)
 		}
 	}
-	lines := debugSortedLines(set)
+	lines := debugSortedBreakpointLines(set)
+	gen := c.bumpBreakpointSyncLocked(file)
 	cli := c.cli
 	c.mu.Unlock()
 
 	if cli == nil {
 		return on, nil
 	}
-	if err := c.syncBreakpoints(cli, file, lines); err != nil {
-		return on, err
-	}
+	go func() {
+		res, err := c.requestBreakpoints(cli, file, lines)
+		c.applyBreakpointSync(file, gen, lines, res, err)
+		c.notifyEvent("breakpoint")
+	}()
 	return on, nil
 }
 
@@ -501,6 +766,9 @@ func (c *debugController) ToggleBreakpoint(file string, line int) (bool, error) 
 // Passing nil or an empty slice clears the file's breakpoints. Local state is
 // updated even when the adapter sync fails, so the UI keeps reflecting the
 // user's intent; the error is returned for reporting.
+//
+// Unlike ToggleBreakpoint this waits for the adapter response; it is intended
+// for callers that are not on the UI goroutine (bulk edits, tests).
 func (c *debugController) SetBreakpoints(file string, lines []int) error {
 	file = debugNormalizeSource(file)
 	if file == "" {
@@ -509,22 +777,26 @@ func (c *debugController) SetBreakpoints(file string, lines []int) error {
 	clean := debugUniqueLines(lines)
 
 	c.mu.Lock()
+	old := c.breakpoints[file]
 	if len(clean) == 0 {
 		delete(c.breakpoints, file)
 	} else {
-		set := make(map[int]bool, len(clean))
+		set := make(map[int]debugBreakpoint, len(clean))
 		for _, line := range clean {
-			set[line] = true
+			// Keep the verification of lines that stay; reset it only for
+			// lines added by this call.
+			set[line] = old[line]
 		}
 		c.breakpoints[file] = set
 	}
+	gen := c.bumpBreakpointSyncLocked(file)
 	cli := c.cli
 	c.mu.Unlock()
 
 	if cli == nil {
 		return nil
 	}
-	return c.syncBreakpoints(cli, file, clean)
+	return c.syncBreakpoints(cli, file, clean, gen)
 }
 
 // Breakpoints returns the sorted line numbers with breakpoints in file. The
@@ -533,7 +805,7 @@ func (c *debugController) Breakpoints(file string) []int {
 	file = debugNormalizeSource(file)
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	return debugSortedLines(c.breakpoints[file])
+	return debugSortedBreakpointLines(c.breakpoints[file])
 }
 
 // AllBreakpoints returns a copy of the whole breakpoint map, keyed by source
@@ -543,55 +815,245 @@ func (c *debugController) AllBreakpoints() map[string][]int {
 	defer c.mu.Unlock()
 	out := make(map[string][]int, len(c.breakpoints))
 	for file, set := range c.breakpoints {
-		if lines := debugSortedLines(set); len(lines) > 0 {
+		if lines := debugSortedBreakpointLines(set); len(lines) > 0 {
 			out[file] = lines
 		}
 	}
 	return out
 }
 
+// breakpointIssuesLocked collects the breakpoints that need a warning in the
+// debug panel. It is called with c.mu held.
+func (c *debugController) breakpointIssuesLocked() []debugBreakpointIssue {
+	if len(c.breakpoints) == 0 && c.bpErr == "" {
+		return nil
+	}
+	files := make([]string, 0, len(c.breakpoints))
+	for file := range c.breakpoints {
+		files = append(files, file)
+	}
+	sort.Strings(files)
+	var out []debugBreakpointIssue
+	for _, file := range files {
+		set := c.breakpoints[file]
+		for _, line := range debugSortedBreakpointLines(set) {
+			b := set[line]
+			if b.Message == "" && (!b.Synced || b.Verified) {
+				continue
+			}
+			msg := b.Message
+			if msg == "" {
+				msg = "断点未验证"
+			}
+			out = append(out, debugBreakpointIssue{Path: file, Line: line, Message: msg})
+			if len(out) >= debugBreakpointIssuesCap {
+				return out
+			}
+		}
+	}
+	if c.bpErr != "" && len(out) < debugBreakpointIssuesCap {
+		out = append(out, debugBreakpointIssue{Message: c.bpErr})
+	}
+	return out
+}
+
+// bumpBreakpointSyncLocked invalidates in-flight sync responses for file and
+// returns the new generation. It is called with c.mu held.
+func (c *debugController) bumpBreakpointSyncLocked(file string) uint64 {
+	if c.bpSync == nil {
+		c.bpSync = make(map[string]uint64)
+	}
+	c.bpSync[file]++
+	return c.bpSync[file]
+}
+
+// resetBreakpointVerificationLocked forgets adapter verification after a
+// session ended: the ids and "verified" flags belong to the dead adapter.
+func (c *debugController) resetBreakpointVerificationLocked() {
+	for file, set := range c.breakpoints {
+		for line, b := range set {
+			b.ID = 0
+			b.Verified = false
+			b.Line = 0
+			b.Message = ""
+			b.Synced = false
+			set[line] = b
+		}
+		c.bumpBreakpointSyncLocked(file)
+	}
+	c.bpErr = ""
+}
+
 // applyStoredBreakpoints pushes the breakpoints collected before Start to a
 // freshly configured adapter. Failures are non-fatal: the session is still
 // usable and the user may re-toggle.
 func (c *debugController) applyStoredBreakpoints(session uint64, cli *dap.Client) {
+	type syncRequest struct {
+		file  string
+		lines []int
+		gen   uint64
+	}
 	c.mu.Lock()
-	sets := make(map[string][]int, len(c.breakpoints))
+	requests := make([]syncRequest, 0, len(c.breakpoints))
 	for file, set := range c.breakpoints {
-		lines := debugSortedLines(set)
-		if len(lines) > 0 {
-			sets[file] = lines
+		if lines := debugSortedBreakpointLines(set); len(lines) > 0 {
+			requests = append(requests, syncRequest{file: file, lines: lines, gen: c.bpSync[file]})
 		}
 	}
 	c.mu.Unlock()
 
-	files := make([]string, 0, len(sets))
-	for file := range sets {
-		files = append(files, file)
-	}
-	sort.Strings(files)
-	for _, file := range files {
+	sort.Slice(requests, func(i, j int) bool { return requests[i].file < requests[j].file })
+	for _, req := range requests {
 		c.mu.Lock()
 		stale := c.session != session || c.cli != cli
 		c.mu.Unlock()
 		if stale {
 			return
 		}
-		_ = c.syncBreakpoints(cli, file, sets[file])
+		_ = c.syncBreakpoints(cli, req.file, req.lines, req.gen)
 	}
 }
 
-// syncBreakpoints sends one setBreakpoints request. The client serializes
-// writes, so calls for different files are safe to issue concurrently.
-func (c *debugController) syncBreakpoints(cli *dap.Client, file string, lines []int) error {
+// requestBreakpoints performs one setBreakpoints round trip. The client
+// serializes writes, so calls for different files are safe to issue
+// concurrently.
+func (c *debugController) requestBreakpoints(cli *dap.Client, file string, lines []int) (*dap.SetBreakpointsResponse, error) {
 	if cli == nil {
-		return nil
+		return nil, nil
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), debugRequestTimeout)
 	defer cancel()
-	if _, err := cli.SetBreakpoints(ctx, file, lines); err != nil {
-		return fmt.Errorf("debug: 同步断点失败: %w", err)
+	res, err := cli.SetBreakpoints(ctx, file, lines)
+	if err != nil {
+		return nil, fmt.Errorf("debug: 同步断点失败: %w", err)
 	}
-	return nil
+	return res, nil
+}
+
+// syncBreakpoints sends one setBreakpoints request and stores the adapter's
+// verification. It blocks and is therefore only called from worker goroutines.
+func (c *debugController) syncBreakpoints(cli *dap.Client, file string, lines []int, gen uint64) error {
+	if cli == nil {
+		return nil
+	}
+	res, err := c.requestBreakpoints(cli, file, lines)
+	c.applyBreakpointSync(file, gen, lines, res, err)
+	return err
+}
+
+// applyBreakpointSync stores the adapter verdict for the breakpoints requested
+// by one sync. A response is ignored when a newer local edit happened while the
+// request was in flight, so an old "verified" cannot resurrect a removed
+// breakpoint's state.
+func (c *debugController) applyBreakpointSync(file string, gen uint64, sent []int, res *dap.SetBreakpointsResponse, reqErr error) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.bpSync[file] != gen {
+		return
+	}
+	set := c.breakpoints[file]
+	if reqErr != nil {
+		c.bpErr = debugTruncateEvent(reqErr.Error())
+		for _, line := range sent {
+			if b, ok := set[line]; ok {
+				b.Verified = false
+				b.Synced = false
+				b.Message = reqErr.Error()
+				set[line] = b
+			}
+		}
+		return
+	}
+	c.bpErr = ""
+	if res == nil {
+		return
+	}
+	for i, line := range sent {
+		if i >= len(res.Breakpoints) {
+			break
+		}
+		b, ok := set[line]
+		if !ok {
+			continue
+		}
+		rb := res.Breakpoints[i]
+		b.Synced = true
+		b.Verified = rb.Verified
+		b.ID = rb.ID
+		b.Message = strings.TrimSpace(rb.Message)
+		if rb.Line > 0 {
+			b.Line = rb.Line
+		}
+		set[line] = b
+	}
+}
+
+// applyBreakpointEventLocked applies a DAP "breakpoint" event to the local
+// breakpoint bookkeeping. Breakpoints can change outside our own
+// setBreakpoints calls (the adapter reports bind/unbind changes), and those
+// events are the only place the adapter's verdict is available then.
+func (c *debugController) applyBreakpointEventLocked(evt dap.BreakpointEvent) {
+	bp := evt.Breakpoint
+	file := debugNormalizeSource(bp.Source.Path)
+	if file == "" || bp.Line <= 0 {
+		return
+	}
+	set := c.breakpoints[file]
+	switch evt.Reason {
+	case "removed":
+		if bp.ID > 0 {
+			for line, b := range set {
+				if b.ID == bp.ID {
+					delete(set, line)
+				}
+			}
+		} else if _, ok := set[bp.Line]; ok {
+			delete(set, bp.Line)
+		}
+		if len(set) == 0 {
+			delete(c.breakpoints, file)
+		}
+		return
+	case "new", "changed", "":
+	default:
+		// Unknown reasons (e.g. "old") still carry a breakpoint snapshot;
+		// treating them like "changed" is the safe superset.
+	}
+	if set == nil {
+		set = make(map[int]debugBreakpoint)
+		c.breakpoints[file] = set
+	}
+	// Prefer the id: Delve may move a breakpoint to the next executable line,
+	// so matching by line alone could miss it.
+	matched := -1
+	if bp.ID > 0 {
+		for line, b := range set {
+			if b.ID == bp.ID {
+				matched = line
+				break
+			}
+		}
+	}
+	if matched < 0 {
+		if _, ok := set[bp.Line]; ok {
+			matched = bp.Line
+		}
+	}
+	if matched < 0 {
+		// The adapter knows a breakpoint we did not track; adopt it so the
+		// gutter and the warning list agree with the session state.
+		set[bp.Line] = debugBreakpoint{}
+		matched = bp.Line
+	}
+	b := set[matched]
+	b.Synced = true
+	b.Verified = bp.Verified
+	b.ID = bp.ID
+	b.Message = strings.TrimSpace(bp.Message)
+	if bp.Line > 0 {
+		b.Line = bp.Line
+	}
+	set[matched] = b
 }
 
 // --- execution control ----------------------------------------------------
@@ -710,15 +1172,15 @@ func (c *debugController) StackTraceContext(ctx context.Context, threadID int) (
 	if cli == nil {
 		return nil, ErrDebugNotStarted
 	}
+	// Capture the generation before the request: if a stop/continue lands
+	// while the response is in flight, the result belongs to a dead stop and
+	// must not be stored.
+	gen := c.currentGeneration()
 	frames, err := cli.StackTrace(ctx, c.resolveThread(threadID))
 	if err != nil {
 		return nil, err
 	}
-	c.mu.Lock()
-	if c.cli == cli {
-		c.frames = frames
-	}
-	c.mu.Unlock()
+	c.storeFrames(gen, cli, frames)
 	return frames, nil
 }
 
@@ -735,15 +1197,12 @@ func (c *debugController) ScopesContext(ctx context.Context, frameID int) ([]dap
 	if cli == nil {
 		return nil, ErrDebugNotStarted
 	}
+	gen := c.currentGeneration()
 	scopes, err := cli.Scopes(ctx, frameID)
 	if err != nil {
 		return nil, err
 	}
-	c.mu.Lock()
-	if c.cli == cli {
-		c.scopes = scopes
-	}
-	c.mu.Unlock()
+	c.storeScopes(gen, cli, frameID, scopes)
 	return scopes, nil
 }
 
@@ -761,15 +1220,12 @@ func (c *debugController) VariablesContext(ctx context.Context, ref int) ([]dap.
 	if cli == nil {
 		return nil, ErrDebugNotStarted
 	}
+	gen := c.currentGeneration()
 	vars, err := cli.Variables(ctx, ref)
 	if err != nil {
 		return nil, err
 	}
-	c.mu.Lock()
-	if c.cli == cli {
-		c.variables[ref] = vars
-	}
-	c.mu.Unlock()
+	c.storeVariables(gen, cli, 0, ref, vars)
 	return vars, nil
 }
 
@@ -791,30 +1247,354 @@ func (c *debugController) EvaluateContext(ctx context.Context, expr string, fram
 }
 
 // Refresh fetches the call stack of threadID (0 = last stopped thread), the
-// scopes of its top frame and the variables of every scope, then stores them
-// for Snapshot. The UI calls this from a goroutine when it observes a stop
-// event; Refresh does not wait for events itself.
+// scopes of the selected frame and the variables of every scope, then stores
+// them for Snapshot. It captures the stop generation before its first request
+// and discards every result that arrives after a newer stop, so a slow refresh
+// cannot overwrite the current location.
+//
+// A failure in one scope's variables does not abort the remaining scopes; the
+// error is returned (and remembered for Snapshot.RefreshError) so the caller
+// can retry. The UI uses RequestRefresh, which also applies retry backoff.
 func (c *debugController) Refresh(ctx context.Context, threadID int) error {
-	frames, err := c.StackTraceContext(ctx, threadID)
+	gen := c.currentGeneration()
+	err := c.refreshStop(ctx, threadID, gen)
+	c.recordRefreshResult(gen, err)
+	if errors.Is(err, errDebugRefreshSuperseded) {
+		// A newer stop or frame selection owns the panes now; the caller has
+		// nothing to retry and no error to show.
+		return nil
+	}
+	return err
+}
+
+// refresh is Refresh with an explicit generation, used by the UI scheduler so
+// the generation belongs to the stop the refresh was requested for even if the
+// goroutine starts slightly later.
+func (c *debugController) refreshStop(ctx context.Context, threadID int, gen debugGeneration) error {
+	cli := c.activeClient()
+	if cli == nil {
+		return ErrDebugNotStarted
+	}
+	frames, err := cli.StackTrace(ctx, c.resolveThread(threadID))
 	if err != nil {
-		return err
+		return fmt.Errorf("debug: 获取调用栈失败: %w", err)
+	}
+	if !c.storeFrames(gen, cli, frames) {
+		// Superseded by a newer stop: there is nothing to show for this one.
+		return errDebugRefreshSuperseded
 	}
 	if len(frames) == 0 {
 		return nil
 	}
-	scopes, err := c.ScopesContext(ctx, frames[0].ID)
-	if err != nil {
-		return err
+
+	c.mu.Lock()
+	// Re-check under the lock: a stop event may have cleared the frames
+	// between storeFrames and this read (the refresh would index a nil
+	// slice otherwise).
+	if !c.generationCurrentLocked(gen) || len(c.frames) == 0 {
+		c.mu.Unlock()
+		return errDebugRefreshSuperseded
 	}
+	selected := c.selected
+	if selected < 0 || selected >= len(c.frames) {
+		selected = 0
+	}
+	frameID := c.frames[selected].ID
+	c.mu.Unlock()
+	if frameID <= 0 {
+		return nil
+	}
+
+	scopes, err := cli.Scopes(ctx, frameID)
+	if err != nil {
+		return fmt.Errorf("debug: 获取变量作用域失败: %w", err)
+	}
+	if !c.storeScopes(gen, cli, frameID, scopes) {
+		// The user selected another frame while the request was in flight;
+		// the scheduler must fetch scopes for the new selection.
+		return errDebugRefreshSuperseded
+	}
+
+	// Fetch every scope even when one fails: a single unavailable scope must
+	// not leave the whole variables pane empty.
+	var firstErr error
 	for _, scope := range scopes {
 		if scope.VariablesReference <= 0 {
 			continue
 		}
-		if _, err := c.VariablesContext(ctx, scope.VariablesReference); err != nil {
-			return err
+		vars, err := cli.Variables(ctx, scope.VariablesReference)
+		if err != nil {
+			if firstErr == nil {
+				firstErr = fmt.Errorf("debug: 获取变量失败: %w", err)
+			}
+			continue
 		}
+		c.storeVariables(gen, cli, frameID, scope.VariablesReference, vars)
 	}
-	return nil
+	return firstErr
+}
+
+// RequestRefresh is called once per UI frame. It starts at most one background
+// refresh for the current stop generation, remembers the requested generation
+// and thread, and applies exponential backoff after failures instead of
+// launching a new three-request refresh every frame. It never blocks on the
+// adapter.
+func (c *debugController) RequestRefresh() {
+	c.mu.Lock()
+	if !c.refreshDueLocked() {
+		c.mu.Unlock()
+		return
+	}
+	gen := c.generationLocked()
+	thread := c.threadID
+	if c.refresh.inFlight == nil {
+		c.refresh.inFlight = make(map[debugGeneration]int)
+	}
+	c.refresh.inFlight[gen]++
+	c.mu.Unlock()
+
+	go func() {
+		ctx, cancel := context.WithTimeout(context.Background(), debugRefreshTimeout)
+		defer cancel()
+		err := c.refreshStop(ctx, thread, gen)
+		c.finishRefresh(gen, err)
+		c.notifyEvent("refreshed")
+	}()
+}
+
+// refreshDueLocked decides whether the frame loop should start a refresh.
+func (c *debugController) refreshDueLocked() bool {
+	if !c.stopped || c.cli == nil || c.refresh.ok {
+		return false
+	}
+	gen := c.generationLocked()
+	if c.refresh.inFlight[gen] > 0 {
+		return false
+	}
+	if !c.refresh.nextTry.IsZero() && time.Now().Before(c.refresh.nextTry) {
+		return false
+	}
+	return true
+}
+
+// finishRefresh updates the scheduling state after a scheduled refresh. Results
+// from an older generation are ignored: they were superseded by a new stop,
+// whose own refresh is tracked separately.
+func (c *debugController) finishRefresh(gen debugGeneration, err error) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if n := c.refresh.inFlight[gen]; n <= 1 {
+		delete(c.refresh.inFlight, gen)
+	} else {
+		c.refresh.inFlight[gen] = n - 1
+	}
+	if gen != c.generationLocked() {
+		return
+	}
+	if errors.Is(err, errDebugRefreshSuperseded) {
+		// Keep ok=false so the next frame starts the refresh for the new
+		// generation, but do not count it as a failure or back off.
+		c.refresh.ok = false
+		c.refresh.err = ""
+		c.refresh.attempts = 0
+		c.refresh.nextTry = time.Time{}
+		return
+	}
+	if err == nil {
+		c.refresh.ok = true
+		c.refresh.err = ""
+		c.refresh.attempts = 0
+		c.refresh.nextTry = time.Time{}
+		return
+	}
+	c.refresh.ok = false
+	c.refresh.err = debugTruncateEvent(err.Error())
+	c.refresh.attempts++
+	c.refresh.nextTry = time.Now().Add(debugRefreshBackoff(c.refresh.attempts))
+}
+
+// recordRefreshResult records a caller-driven Refresh (the live test, or a
+// future UI path) without touching the in-flight counter it did not use.
+func (c *debugController) recordRefreshResult(gen debugGeneration, err error) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if gen != c.generationLocked() {
+		return
+	}
+	if errors.Is(err, errDebugRefreshSuperseded) {
+		// The data belongs to an old selection; leave ok=false so the next
+		// frame retries for the current one.
+		c.refresh.ok = false
+		c.refresh.err = ""
+		return
+	}
+	if err == nil {
+		c.refresh.ok = true
+		c.refresh.err = ""
+		c.refresh.attempts = 0
+		c.refresh.nextTry = time.Time{}
+		return
+	}
+	c.refresh.ok = false
+	c.refresh.err = debugTruncateEvent(err.Error())
+}
+
+// debugRefreshBackoff returns the retry delay after n consecutive failures.
+func debugRefreshBackoff(n int) time.Duration {
+	if n < 1 {
+		return 0
+	}
+	delay := debugRefreshBackoffBase
+	for i := 1; i < n && delay < debugRefreshBackoffCap; i++ {
+		delay *= 2
+	}
+	if delay > debugRefreshBackoffCap {
+		delay = debugRefreshBackoffCap
+	}
+	return delay
+}
+
+// --- generation helpers ---------------------------------------------------
+
+// currentGeneration returns the generation of the state currently displayed.
+func (c *debugController) currentGeneration() debugGeneration {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return c.generationLocked()
+}
+
+// generationLocked returns the current generation; c.mu must be held.
+func (c *debugController) generationLocked() debugGeneration {
+	return debugGeneration{session: c.session, stop: c.stopEpoch}
+}
+
+// generationCurrentLocked reports whether gen still describes the live stop.
+// c.mu must be held.
+func (c *debugController) generationCurrentLocked(gen debugGeneration) bool {
+	return c.session == gen.session && c.stopEpoch == gen.stop
+}
+
+// storeFrames stores a stack trace only if it belongs to the live generation
+// and connection.
+func (c *debugController) storeFrames(gen debugGeneration, cli *dap.Client, frames []dap.StackFrame) bool {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if !c.generationCurrentLocked(gen) || c.cli != cli {
+		return false
+	}
+	c.frames = frames
+	if c.selected >= len(frames) {
+		c.selected = 0
+	}
+	return true
+}
+
+// storeScopes stores scopes only when they match the live generation, the live
+// connection and the currently selected frame.
+func (c *debugController) storeScopes(gen debugGeneration, cli *dap.Client, frameID int, scopes []dap.Scope) bool {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if !c.generationCurrentLocked(gen) || c.cli != cli {
+		return false
+	}
+	if id, ok := c.selectedFrameIDLocked(); !ok || id != frameID {
+		return false
+	}
+	c.scopes = scopes
+	c.scopesFrame = frameID
+	c.variables = make(map[int][]dap.Variable)
+	return true
+}
+
+// storeVariables stores one scope's variables only for the live generation.
+// When frameID is non-zero it must still be the frame whose scopes are shown,
+// so a late response for a previous frame selection is dropped.
+func (c *debugController) storeVariables(gen debugGeneration, cli *dap.Client, frameID, ref int, vars []dap.Variable) bool {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if !c.generationCurrentLocked(gen) || c.cli != cli {
+		return false
+	}
+	if frameID != 0 && c.scopesFrame != frameID {
+		return false
+	}
+	if c.variables == nil {
+		c.variables = make(map[int][]dap.Variable)
+	}
+	c.variables[ref] = vars
+	return true
+}
+
+// invalidateStopsLocked starts a new stop generation: every in-flight refresh
+// becomes stale and the scheduler forgets the previous stop's backoff.
+// c.mu must be held.
+func (c *debugController) invalidateStopsLocked() {
+	c.stopEpoch++
+	c.refresh.attempts = 0
+	c.refresh.nextTry = time.Time{}
+	c.refresh.ok = false
+	c.refresh.err = ""
+	c.selected = 0
+	c.scopesFrame = 0
+}
+
+// selectedFrameLocked returns the stack frame whose scopes are shown.
+func (c *debugController) selectedFrameLocked() (dap.StackFrame, bool) {
+	if len(c.frames) == 0 {
+		return dap.StackFrame{}, false
+	}
+	idx := c.selected
+	if idx < 0 || idx >= len(c.frames) {
+		idx = 0
+	}
+	return c.frames[idx], true
+}
+
+// selectedFrameIDLocked returns the id of the selected stack frame (0 when
+// there is none).
+func (c *debugController) selectedFrameIDLocked() (int, bool) {
+	fr, ok := c.selectedFrameLocked()
+	if !ok || fr.ID <= 0 {
+		return 0, false
+	}
+	return fr.ID, true
+}
+
+// SelectFrame selects the stack frame whose variables are shown. It clears the
+// old scopes immediately and fetches the new frame's scopes on a goroutine, so
+// clicking a frame never blocks the UI and never shows the previous frame's
+// variables.
+func (c *debugController) SelectFrame(idx int) bool {
+	c.mu.Lock()
+	if len(c.frames) == 0 {
+		c.mu.Unlock()
+		return false
+	}
+	if idx < 0 {
+		idx = 0
+	} else if idx >= len(c.frames) {
+		idx = len(c.frames) - 1
+	}
+	if idx == c.selected {
+		c.mu.Unlock()
+		// Re-clicking the selected frame is also a manual retry, useful when
+		// the scopes request failed and the next backoff has not elapsed yet.
+		c.RequestRefresh()
+		return true
+	}
+	c.selected = idx
+	c.scopes = nil
+	c.scopesFrame = 0
+	c.variables = make(map[int][]dap.Variable)
+	// The stop's data is only partially loaded for the new selection, so the
+	// scheduler may start (or retry) a refresh for it.
+	c.refresh.ok = false
+	c.refresh.err = ""
+	c.refresh.attempts = 0
+	c.refresh.nextTry = time.Time{}
+	c.mu.Unlock()
+	c.RequestRefresh()
+	return true
 }
 
 // --- event pump -----------------------------------------------------------
@@ -844,6 +1624,9 @@ func (c *debugController) handleEvent(session uint64, ev dap.Event) {
 		if err != nil {
 			stopped = dap.StoppedEvent{}
 		}
+		// A new stop invalidates every frame/scope/variable reference and
+		// every in-flight refresh from the previous stop.
+		c.invalidateStopsLocked()
 		c.running = false
 		c.stopped = true
 		c.exited = false
@@ -859,6 +1642,7 @@ func (c *debugController) handleEvent(session uint64, ev dap.Event) {
 		message = "stopped:" + stopped.Reason
 		notify = true
 	case dap.EventContinued:
+		c.invalidateStopsLocked()
 		c.running = true
 		c.stopped = false
 		c.exited = false
@@ -874,6 +1658,7 @@ func (c *debugController) handleEvent(session uint64, ev dap.Event) {
 		if err != nil {
 			exited = dap.ExitedEvent{}
 		}
+		c.invalidateStopsLocked()
 		c.exited = true
 		c.exitCode = exited.ExitCode
 		c.running = false
@@ -886,9 +1671,13 @@ func (c *debugController) handleEvent(session uint64, ev dap.Event) {
 		message = fmt.Sprintf("exited:%d", exited.ExitCode)
 		notify = true
 	case dap.EventTerminated:
+		c.invalidateStopsLocked()
 		c.running = false
 		c.stopped = false
 		c.reason = ""
+		c.frames = nil
+		c.scopes = nil
+		c.variables = make(map[int][]dap.Variable)
 		if !c.exited {
 			c.status = debugStatusTerminated
 		}
@@ -910,6 +1699,12 @@ func (c *debugController) handleEvent(session uint64, ev dap.Event) {
 		}
 		return
 	case dap.EventBreakpoint:
+		// Verify/reject bookkeeping comes from the event body, not just from
+		// the setBreakpoints response: Delve also reports breakpoints bound
+		// or rejected after configuration.
+		if evt, err := ev.Breakpoint(); err == nil {
+			c.applyBreakpointEventLocked(evt)
+		}
 		message = "breakpoint"
 		notify = true
 	default:
@@ -939,6 +1734,7 @@ func (c *debugController) onEventStreamClosed(session uint64) {
 	c.started = false
 	c.running = false
 	c.stopped = false
+	c.invalidateStopsLocked()
 	if !c.exited && c.status != debugStatusTerminated {
 		c.status = debugStatusDisconnected
 	}
@@ -946,8 +1742,15 @@ func (c *debugController) onEventStreamClosed(session uint64) {
 	c.frames = nil
 	c.scopes = nil
 	c.variables = make(map[int][]dap.Variable)
+	// The connection is gone, so nothing can observe the adapter or the
+	// debuggee any more. Reap the whole tree instead of leaving a stray
+	// __debug_bin*.exe behind when the adapter exited without a disconnect.
+	cmd := c.cmd
+	job := c.detachJobLocked()
+	c.resetBreakpointVerificationLocked()
 	callback := c.onEvent
 	c.mu.Unlock()
+	debugTerminateProcessTree(cmd, job)
 	if callback != nil {
 		callback("disconnected")
 	}
@@ -963,16 +1766,21 @@ func (c *debugController) failStart(session uint64, cause error) error {
 
 // abortStart cleans up a session that failed during Start. It is safe to race
 // with Stop: whoever observes the session first clears it, and the bumped
-// session id keeps the event goroutine from touching the final state.
+// session id keeps the event goroutine from touching the final state. A live
+// adapter process is always killed as a tree, even when the session already
+// changed, so a failed start cannot leak the debuggee.
 func (c *debugController) abortStart(session uint64, cause error) {
 	c.mu.Lock()
 	if c.session != session {
+		// A concurrent Stop already owns the teardown; it has seen (or will
+		// see) the same cmd. Nothing else to do.
 		c.mu.Unlock()
 		return
 	}
 	cli := c.cli
 	cmd := c.cmd
 	done := c.done
+	job := c.detachJobLocked()
 	c.closing = true
 	c.status = debugStatusStartFailed
 	c.lastEvt = debugTruncateEvent("error:" + cause.Error())
@@ -985,73 +1793,74 @@ func (c *debugController) abortStart(session uint64, cause error) {
 		_ = cli.Close()
 	}
 	if cmd != nil {
-		if !debugWaitProc(done, debugAbortWait) && cmd.Process != nil {
-			_ = cmd.Process.Kill()
+		if !debugWaitProc(done, debugAbortWait) {
+			debugTerminateProcessTree(cmd, job)
+			job = 0 // consumed
 			debugWaitProc(done, debugKillWait)
 		}
 	}
+	if job != 0 {
+		_ = windows.CloseHandle(job)
+	}
 
 	c.mu.Lock()
+	// Stop may have completed while the adapter was shutting down; in that
+	// case it owns the final state and already bumped the session.
+	if c.session != session {
+		c.mu.Unlock()
+		return
+	}
 	c.session++
 	c.cli = nil
 	c.cmd = nil
 	c.done = nil
 	c.started = false
 	c.closing = false
-	c.running = false
-	c.stopped = false
-	c.frames = nil
-	c.scopes = nil
-	c.variables = make(map[int][]dap.Variable)
+	c.resetSessionStateLocked()
+	c.resetBreakpointVerificationLocked()
 	c.mu.Unlock()
 }
 
+// detachJobLocked hands the kill-on-close job handle to the caller and clears
+// it, so exactly one teardown path closes it. c.mu must be held.
+func (c *debugController) detachJobLocked() windows.Handle {
+	job := c.job
+	c.job = 0
+	return job
+}
+
+// resetSessionStateLocked clears the per-session debugger data and starts a
+// new stop generation so in-flight refreshes cannot repopulate it. c.mu must
+// be held.
+func (c *debugController) resetSessionStateLocked() {
+	c.running = false
+	c.stopped = false
+	c.exited = false
+	c.exitCode = 0
+	c.reason = ""
+	c.threadID = 0
+	c.frames = nil
+	c.scopes = nil
+	c.variables = make(map[int][]dap.Variable)
+	c.scopesFrame = 0
+	c.lastEvt = ""
+	c.invalidateStopsLocked()
+}
+
 // debugResolveDlvBinary resolves the Delve executable. An explicit dlvPath
-// wins; otherwise "dlv" is looked up in PATH and finally in the usual Go
-// install locations (GOPATH/bin, %USERPROFILE%/go/bin), because a Go
-// toolchain installed with `go install` is often not on a GUI app's PATH.
+// wins; otherwise the shared tool resolver looks in PATH, GOPATH/bin, GOBIN and
+// the usual Go install locations, because a Go toolchain installed with `go
+// install` is often not on a GUI app's PATH.
 func debugResolveDlvBinary(dlvPath string) (string, error) {
+	if resolved := resolveExternalTool(dlvPath, "dlv"); resolved != "" {
+		return resolved, nil
+	}
 	configured := strings.TrimSpace(dlvPath)
 	if configured != "" {
-		resolved, err := exec.LookPath(configured)
-		if err != nil {
-			return "", fmt.Errorf("debug: dlvPath %q 不可用: %w", configured, err)
-		}
-		return resolved, nil
-	}
-	if resolved, err := exec.LookPath("dlv"); err == nil {
-		return resolved, nil
-	}
-	for _, candidate := range debugDlvFallbackPaths() {
-		if resolved, err := exec.LookPath(candidate); err == nil {
-			return resolved, nil
-		}
+		return "", fmt.Errorf("debug: dlvPath %q 不可用", configured)
 	}
 	return "", errors.New(
 		"debug: 找不到 Delve 可执行文件 dlv（可在 settings.json 的 dlvPath 中指定绝对路径，或安装：go install github.com/go-delve/delve/cmd/dlv@latest）")
-}
-
-// debugDlvFallbackPaths lists the conventional `go install` output locations.
-func debugDlvFallbackPaths() []string {
-	var dirs []string
-	if gopath := strings.TrimSpace(os.Getenv("GOPATH")); gopath != "" {
-		for _, dir := range filepath.SplitList(gopath) {
-			if dir != "" {
-				dirs = append(dirs, filepath.Join(dir, "bin"))
-			}
-		}
-	}
-	if home, err := os.UserHomeDir(); err == nil && home != "" {
-		dirs = append(dirs, filepath.Join(home, "go", "bin"))
-	}
-	names := []string{"dlv.exe", "dlv"}
-	paths := make([]string, 0, len(dirs)*len(names))
-	for _, dir := range dirs {
-		for _, name := range names {
-			paths = append(paths, filepath.Join(dir, name))
-		}
-	}
-	return paths
 }
 
 // debugResolveLaunchTarget maps a UI debug target onto the launch arguments
@@ -1235,6 +2044,19 @@ func debugTruncateEvent(s string) string {
 	return string(runes[:debugEventCap]) + "…"
 }
 
+// debugTruncate shortens s to at most n runes. Cutting bytes would split a CJK
+// rune or an emoji and leave invalid UTF-8 for the text shaper.
+func debugTruncate(s string, n int) string {
+	if n <= 0 {
+		return ""
+	}
+	if utf8.RuneCountInString(s) <= n {
+		return s
+	}
+	runes := []rune(s)
+	return string(runes[:n]) + "…"
+}
+
 // debugNormalizeSource cleans a source path for use as a breakpoint map key.
 func debugNormalizeSource(file string) string {
 	file = strings.TrimSpace(file)
@@ -1244,14 +2066,15 @@ func debugNormalizeSource(file string) string {
 	return filepath.Clean(file)
 }
 
-// debugSortedLines returns the sorted line numbers of set as a copy.
-func debugSortedLines(set map[int]bool) []int {
+// debugSortedBreakpointLines returns the sorted requested line numbers of a
+// breakpoint set as a copy.
+func debugSortedBreakpointLines(set map[int]debugBreakpoint) []int {
 	if len(set) == 0 {
 		return nil
 	}
 	lines := make([]int, 0, len(set))
-	for line, on := range set {
-		if on && line > 0 {
+	for line := range set {
+		if line > 0 {
 			lines = append(lines, line)
 		}
 	}
@@ -1273,5 +2096,151 @@ func debugUniqueLines(lines []int) []int {
 			set[line] = true
 		}
 	}
-	return debugSortedLines(set)
+	if len(set) == 0 {
+		return nil
+	}
+	out := make([]int, 0, len(set))
+	for line := range set {
+		out = append(out, line)
+	}
+	sort.Ints(out)
+	return out
+}
+
+// --- launch and process helpers -------------------------------------------
+
+// SetLaunchOptions configures the program arguments and environment passed to
+// the debuggee by the next Start. A nil or empty args slice and a nil or empty
+// environment clear the options, which are the defaults, so the debuggee
+// inherits the adapter's environment. The values are copied and may be reused
+// by the caller.
+//
+// The UI can call this before Start with values from settings. Settings has no
+// launch-options fields yet, so the App must add them and call this method
+// before Start (see the implementation report for the exact wiring).
+func (c *debugController) SetLaunchOptions(args []string, env map[string]string) {
+	// Program arguments are kept verbatim: an empty element is a valid argv
+	// entry. Only a nil/empty slice clears them.
+	var cleanArgs []string
+	if len(args) > 0 {
+		cleanArgs = append([]string(nil), args...)
+	}
+	var cleanEnv map[string]string
+	if len(env) > 0 {
+		cleanEnv = make(map[string]string, len(env))
+		for key, value := range env {
+			if key = strings.TrimSpace(key); key != "" {
+				cleanEnv[key] = value
+			}
+		}
+		if len(cleanEnv) == 0 {
+			cleanEnv = nil
+		}
+	}
+	c.mu.Lock()
+	c.launchArgs = cleanArgs
+	c.launchEnv = cleanEnv
+	c.mu.Unlock()
+}
+
+// launchArguments builds the DAP launch payload, adding the optional argv and
+// environment only when the caller configured them (existing sessions keep
+// their exact launch request otherwise).
+func (c *debugController) launchArguments(program, workDir, mode string) map[string]any {
+	args := map[string]any{
+		"mode":        mode,
+		"program":     program,
+		"cwd":         workDir,
+		"outputMode":  "remote",
+		"stopOnEntry": false,
+	}
+	c.mu.Lock()
+	if len(c.launchArgs) > 0 {
+		args["args"] = append([]string(nil), c.launchArgs...)
+	}
+	if len(c.launchEnv) > 0 {
+		env := make(map[string]string, len(c.launchEnv))
+		for key, value := range c.launchEnv {
+			env[key] = value
+		}
+		args["env"] = env
+	}
+	c.mu.Unlock()
+	return args
+}
+
+// debugNewKillJob puts cmd into a Windows job object that kills every process
+// in it when the handle is closed. The adapter starts the debuggee as a child,
+// so closing the job during teardown reliably kills __debug_bin*.exe even when
+// the DAP disconnect failed. It returns 0 when a job cannot be created (for
+// example when the current process is already in a restrictive job);
+// debugTerminateProcessTree then falls back to taskkill /T.
+func debugNewKillJob(cmd *exec.Cmd) windows.Handle {
+	if cmd == nil || cmd.Process == nil {
+		return 0
+	}
+	job, err := windows.CreateJobObject(nil, nil)
+	if err != nil {
+		return 0
+	}
+	var info windows.JOBOBJECT_EXTENDED_LIMIT_INFORMATION
+	info.BasicLimitInformation.LimitFlags = windows.JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE
+	if _, err := windows.SetInformationJobObject(
+		job,
+		uint32(windows.JobObjectExtendedLimitInformation),
+		uintptr(unsafe.Pointer(&info)),
+		uint32(unsafe.Sizeof(info)),
+	); err != nil {
+		_ = windows.CloseHandle(job)
+		return 0
+	}
+	// AssignProcessToJobObject needs a process handle, not a pid.
+	proc, err := windows.OpenProcess(windows.PROCESS_SET_QUOTA|windows.PROCESS_TERMINATE, false, uint32(cmd.Process.Pid))
+	if err != nil {
+		_ = windows.CloseHandle(job)
+		return 0
+	}
+	defer windows.CloseHandle(proc)
+	if err := windows.AssignProcessToJobObject(job, proc); err != nil {
+		_ = windows.CloseHandle(job)
+		return 0
+	}
+	return job
+}
+
+// debugTerminateProcessTree force-kills cmd and every process it spawned. The
+// job handle (when non-zero) is consumed. taskkill /T runs before the parent is
+// killed, otherwise Windows re-parents the children and /T can no longer find
+// them.
+func debugTerminateProcessTree(cmd *exec.Cmd, job windows.Handle) {
+	if job != 0 {
+		// KILL_ON_JOB_CLOSE terminates the adapter and every process it
+		// spawned, including the debuggee, so no taskkill fallback is needed.
+		if err := windows.CloseHandle(job); err == nil {
+			return
+		}
+	}
+	if cmd == nil || cmd.Process == nil || cmd.Process.Pid <= 0 {
+		return
+	}
+	// Bound the fallback: a wedged taskkill must not freeze session teardown.
+	ctx, cancel := context.WithTimeout(context.Background(), debugProcWait)
+	defer cancel()
+	kill := exec.CommandContext(ctx, "taskkill", "/T", "/F", "/PID", strconv.Itoa(cmd.Process.Pid))
+	kill.SysProcAttr = &syscall.SysProcAttr{HideWindow: true}
+	_ = kill.Run()
+	// The adapter may already be gone (taskkill /T then fails); make sure the
+	// parent itself is dead as well.
+	_ = cmd.Process.Kill()
+}
+
+// notifyEvent hands msg to the OnEvent callback outside the lock. It is used
+// by background tasks (refresh, breakpoint sync) that must wake the frame loop.
+func (c *debugController) notifyEvent(msg string) {
+	c.mu.Lock()
+	callback := c.onEvent
+	c.mu.Unlock()
+	if callback != nil {
+		callback(msg)
+	}
 }

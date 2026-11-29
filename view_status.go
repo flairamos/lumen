@@ -17,12 +17,19 @@ import (
 )
 
 // statusBar is the 28dp light band.
+//
+// Layout: file path and branch on the left, a truncating status message in the
+// middle, and the fixed cursor/language/LSP chips on the right. The previous
+// version put every chip and the whole status message in one unconstrained Row,
+// so a long message (for example a gopls startup error) ran past the window
+// edge and pushed the cursor position off-screen.
 func (a *App) statusBar(gtx C) D {
 	ww := gtx.Constraints.Max.X
 	h := gtx.Dp(unit.Dp(28))
 	gtx.Constraints = layout.Exact(image.Pt(ww, h))
 	fillMax(gtx, a.ui.Surface)
 	paint.FillShape(gtx.Ops, a.ui.LineSoft, clip.Rect{Max: image.Pt(ww, 1)}.Op())
+	a.statusProgressLine(gtx, ww)
 	return layout.Inset{Left: unit.Dp(12), Right: unit.Dp(12)}.Layout(gtx, func(gtx C) D {
 		return layout.Flex{Axis: layout.Horizontal, Alignment: layout.Middle}.Layout(gtx,
 			layout.Rigid(func(gtx C) D {
@@ -30,26 +37,57 @@ func (a *App) statusBar(gtx C) D {
 				if tab := a.activeTab(); tab != nil {
 					path = a.rel(tab.Path)
 				}
+				// Give the document path at most a third of the band so the
+				// centre message and the cursor chips always keep room.
+				gtx.Constraints.Max.X = min(gtx.Constraints.Max.X, ww*32/100)
 				return hstack(unit.Dp(8),
 					a.txt(path, 11, a.ui.TextFaint, 400).Layout,
 					func(gtx C) D { return a.gitBranchLabel(gtx) },
 				)(gtx)
 			}),
-			layout.Flexed(1, flexFill),
+			layout.Flexed(1, func(gtx C) D {
+				if a.status == "" {
+					return D{Size: image.Pt(gtx.Constraints.Max.X, 0)}
+				}
+				// a.txt applies trText; translating here again would be a no-op
+				// for English but re-scan every frame.
+				return layout.Inset{Left: unit.Dp(12), Right: unit.Dp(12)}.Layout(gtx,
+					a.txt(a.status, 11, a.ui.TextFaint, 400).Layout)
+			}),
+			layout.Rigid(func(gtx C) D {
+				return a.busyChip(gtx)
+			}),
 			layout.Rigid(func(gtx C) D {
 				line, col, lang := 1, 1, ""
 				if tab := a.activeTab(); tab != nil {
 					line, col = tab.CursorLine+1, tab.CursorCol+1
 					lang = langForPath(tab.Path)
 				}
-				return hstack(unit.Dp(14),
+				return hstack(unit.Dp(12),
 					a.txt(fmtLineCol(line, col), 11, a.ui.TextDim, 400).Layout,
 					a.txt("空格 "+itoa(a.settings.TabSize), 11, a.ui.TextFaint, 400).Layout,
 					a.txt(lang, 11, a.ui.TextFaint, 400).Layout,
-					a.txt(a.debugStatusText(), 11, a.ui.Accent, 400).Layout,
-					a.txt(a.lspStatusText(), 11, a.ui.TextFaint, 400).Layout,
-					a.txt(a.status, 11, a.ui.TextFaint, 400).Layout,
 				)(gtx)
+			}),
+			layout.Rigid(func(gtx C) D {
+				text := a.debugStatusText()
+				if text == "" {
+					return D{Size: image.Pt(0, 0)}
+				}
+				return layout.Inset{Left: unit.Dp(10)}.Layout(gtx,
+					a.txt(text, 11, a.ui.Accent, 400).Layout)
+			}),
+			layout.Rigid(func(gtx C) D {
+				text := a.lspStatusText()
+				if text == "" {
+					return D{Size: image.Pt(0, 0)}
+				}
+				// The full failure text (with the exec error tail) stays
+				// available in the tool card; the band only has room for a
+				// short summary.
+				gtx.Constraints.Max.X = min(gtx.Constraints.Max.X, ww*28/100)
+				return layout.Inset{Left: unit.Dp(10)}.Layout(gtx,
+					a.txt(text, 11, a.ui.TextFaint, 400).Layout)
 			}),
 		)
 	})

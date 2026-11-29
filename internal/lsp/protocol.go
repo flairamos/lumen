@@ -3,6 +3,7 @@ package lsp
 import (
 	"bytes"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -40,6 +41,10 @@ const (
 	methodDefinition         = "textDocument/definition"
 	methodCompletion         = "textDocument/completion"
 	methodFormatting         = "textDocument/formatting"
+	methodReferences         = "textDocument/references"
+	methodRename             = "textDocument/rename"
+	methodCodeAction         = "textDocument/codeAction"
+	methodDocumentSymbol     = "textDocument/documentSymbol"
 	methodPublishDiagnostics = "textDocument/publishDiagnostics"
 
 	methodWorkspaceConfiguration     = "workspace/configuration"
@@ -108,6 +113,108 @@ type FormattingOptions struct {
 	// InsertSpaces reports whether the server should format with spaces rather
 	// than tabs.
 	InsertSpaces bool `json:"insertSpaces"`
+}
+
+// WorkspaceEdit describes edits across zero or more documents. Changes uses
+// URIs as keys; DocumentChanges is the newer, version-aware form.
+type WorkspaceEdit struct {
+	Changes         map[string][]TextEdit `json:"changes,omitempty"`
+	DocumentChanges []TextDocumentEdit    `json:"documentChanges,omitempty"`
+}
+
+// UnmarshalJSON decodes a workspace edit, keeping only text document edits.
+//
+// documentChanges is a union that also carries create/rename/delete resource
+// operations. Lumen does not implement those, and decoding one as a text
+// document edit would leave an empty URI behind, which the editor would then
+// try to open as a file. They are therefore dropped here instead of surfacing
+// as a bogus edit.
+func (e *WorkspaceEdit) UnmarshalJSON(data []byte) error {
+	var raw struct {
+		Changes         map[string][]TextEdit `json:"changes"`
+		DocumentChanges []json.RawMessage     `json:"documentChanges"`
+	}
+	if err := json.Unmarshal(data, &raw); err != nil {
+		return err
+	}
+	*e = WorkspaceEdit{Changes: raw.Changes}
+	for _, item := range raw.DocumentChanges {
+		item = bytes.TrimSpace(item)
+		if isJSONNull(item) || item[0] != '{' {
+			continue
+		}
+		var edit TextDocumentEdit
+		if err := json.Unmarshal(item, &edit); err != nil {
+			return fmt.Errorf("lsp: decode documentChanges entry: %w", err)
+		}
+		if edit.TextDocument.URI == "" {
+			continue
+		}
+		e.DocumentChanges = append(e.DocumentChanges, edit)
+	}
+	return nil
+}
+
+// TextDocumentEdit is a versioned set of edits for one document. Version is
+// nil when the server omitted it or sent null, in which case the edit is not
+// version checked.
+type TextDocumentEdit struct {
+	TextDocument OptionalVersionedTextDocumentIdentifier `json:"textDocument"`
+	Edits        []TextEdit                              `json:"edits"`
+}
+
+// OptionalVersionedTextDocumentIdentifier is the textDocument of a workspace
+// edit: unlike didChange, the protocol lets the version be absent or null.
+type OptionalVersionedTextDocumentIdentifier struct {
+	URI     string `json:"uri"`
+	Version *int   `json:"version"`
+}
+
+// Command is a server-side command reference returned by a code action.
+type Command struct {
+	Title     string `json:"title"`
+	Command   string `json:"command"`
+	Arguments []any  `json:"arguments,omitempty"`
+}
+
+// CodeAction is one Quick Fix offered by the server at a position.
+type CodeAction struct {
+	Title       string         `json:"title"`
+	Kind        string         `json:"kind,omitempty"`
+	Diagnostics []Diagnostic   `json:"diagnostics,omitempty"`
+	Edit        *WorkspaceEdit `json:"edit,omitempty"`
+	Command     *Command       `json:"command,omitempty"`
+}
+
+// DocumentSymbol is a symbol inside one document. Children is populated when
+// the client advertises hierarchical document symbol support.
+type DocumentSymbol struct {
+	Name           string           `json:"name"`
+	Detail         string           `json:"detail,omitempty"`
+	Kind           int              `json:"kind"`
+	Range          Range            `json:"range"`
+	SelectionRange Range            `json:"selectionRange"`
+	Children       []DocumentSymbol `json:"children,omitempty"`
+}
+
+// SymbolInformation is the flat legacy form of a document symbol response.
+type SymbolInformation struct {
+	Name          string   `json:"name"`
+	Kind          int      `json:"kind"`
+	Location      Location `json:"location"`
+	ContainerName string   `json:"containerName,omitempty"`
+}
+
+// SymbolKindName returns a short label for an LSP symbol kind.
+func SymbolKindName(kind int) string {
+	names := [...]string{"", "file", "module", "namespace", "package", "class", "method",
+		"property", "field", "constructor", "enum", "interface", "function", "variable",
+		"constant", "string", "number", "boolean", "array", "object", "key", "null",
+		"enum-member", "struct", "event", "operator", "type-parameter"}
+	if kind < 1 || kind >= len(names) {
+		return "symbol"
+	}
+	return names[kind]
 }
 
 // MarkupContent is markdown or plaintext content returned by a language server.
@@ -258,6 +365,10 @@ type ServerCapabilities struct {
 	DefinitionProvider         json.RawMessage  `json:"definitionProvider,omitempty"`
 	CompletionProvider         json.RawMessage  `json:"completionProvider,omitempty"`
 	DocumentFormattingProvider json.RawMessage  `json:"documentFormattingProvider,omitempty"`
+	ReferencesProvider         json.RawMessage  `json:"referencesProvider,omitempty"`
+	RenameProvider             json.RawMessage  `json:"renameProvider,omitempty"`
+	CodeActionProvider         json.RawMessage  `json:"codeActionProvider,omitempty"`
+	DocumentSymbolProvider     json.RawMessage  `json:"documentSymbolProvider,omitempty"`
 }
 
 // TextDocumentSyncKind values from the LSP specification.
@@ -415,6 +526,49 @@ type textDocumentClientCapabilities struct {
 	Completion         completionClientCapabilities         `json:"completion"`
 	Formatting         documentFormattingClientCapabilities `json:"formatting"`
 	PublishDiagnostics publishDiagnosticsClientCapabilities `json:"publishDiagnostics"`
+	References         referenceClientCapabilities          `json:"references"`
+	Rename             renameClientCapabilities             `json:"rename"`
+	CodeAction         codeActionClientCapabilities         `json:"codeAction"`
+	DocumentSymbol     documentSymbolClientCapabilities     `json:"documentSymbol"`
+}
+
+type referenceClientCapabilities struct {
+	DynamicRegistration bool `json:"dynamicRegistration,omitempty"`
+}
+
+type renameClientCapabilities struct {
+	DynamicRegistration bool `json:"dynamicRegistration,omitempty"`
+	PrepareSupport      bool `json:"prepareSupport,omitempty"`
+}
+
+type codeActionClientCapabilities struct {
+	DynamicRegistration bool `json:"dynamicRegistration,omitempty"`
+	// CodeActionLiteralSupport tells the server it may answer with CodeAction
+	// objects (kind/edit/command) instead of bare Commands. Without it a
+	// spec-compliant server only sends Commands and Ctrl+. loses quick fixes
+	// that carry a WorkspaceEdit.
+	CodeActionLiteralSupport *codeActionLiteralSupport `json:"codeActionLiteralSupport,omitempty"`
+	// IsPreferredSupport lets the server mark the preferred quick fix.
+	IsPreferredSupport bool `json:"isPreferredSupport,omitempty"`
+}
+
+type codeActionLiteralSupport struct {
+	CodeActionKind codeActionKindSupport `json:"codeActionKind"`
+}
+
+type codeActionKindSupport struct {
+	ValueSet []string `json:"valueSet"`
+}
+
+// codeActionKinds are the code action kinds the editor can run: quick fixes
+// plus refactor/source actions whose edits are plain text edits.
+var codeActionKinds = []string{
+	"quickfix", "refactor", "refactor.extract", "refactor.inline",
+	"refactor.rewrite", "source", "source.fixAll", "source.organizeImports",
+}
+
+type documentSymbolClientCapabilities struct {
+	HierarchicalDocumentSymbolSupport bool `json:"hierarchicalDocumentSymbolSupport,omitempty"`
 }
 
 type textDocumentSyncClientCapabilities struct {
@@ -459,6 +613,15 @@ func makeInitializeParams(rootPath string) (initializeParams, []WorkspaceFolder)
 				Completion:         completionClientCapabilities{DocumentationFormat: []string{MarkupKindMarkdown}},
 				Formatting:         documentFormattingClientCapabilities{},
 				PublishDiagnostics: publishDiagnosticsClientCapabilities{RelatedInformation: true, VersionSupport: true},
+				References:         referenceClientCapabilities{},
+				Rename:             renameClientCapabilities{PrepareSupport: true},
+				CodeAction: codeActionClientCapabilities{
+					CodeActionLiteralSupport: &codeActionLiteralSupport{
+						CodeActionKind: codeActionKindSupport{ValueSet: codeActionKinds},
+					},
+					IsPreferredSupport: true,
+				},
+				DocumentSymbol: documentSymbolClientCapabilities{HierarchicalDocumentSymbolSupport: true},
 			},
 		},
 	}
@@ -506,8 +669,21 @@ type didOpenTextDocumentParams struct {
 	TextDocument textDocumentItem `json:"textDocument"`
 }
 
+// TextDocumentContentChangeEvent describes one edit using byte offsets in the
+// document text. Client methods convert it to LSP UTF-16 positions.
+type TextDocumentContentChangeEvent struct {
+	Start   int
+	End     int
+	NewText string
+}
+
 type textDocumentContentChangeEvent struct {
-	Text string `json:"text"`
+	Range *Range `json:"range,omitempty"`
+	Text  string `json:"text"`
+}
+
+func lspRangeForBytes(text string, start, end int) Range {
+	return Range{Start: OffsetToPosition(text, start), End: OffsetToPosition(text, end)}
 }
 
 type didChangeTextDocumentParams struct {
@@ -526,6 +702,32 @@ type didCloseTextDocumentParams struct {
 type documentFormattingParams struct {
 	TextDocument textDocumentIdentifier `json:"textDocument"`
 	Options      FormattingOptions      `json:"options"`
+}
+
+type referenceParams struct {
+	TextDocument textDocumentIdentifier `json:"textDocument"`
+	Position     Position               `json:"position"`
+	Context      referenceContext       `json:"context"`
+}
+
+type referenceContext struct {
+	IncludeDeclaration bool `json:"includeDeclaration"`
+}
+
+type renameParams struct {
+	TextDocument textDocumentIdentifier `json:"textDocument"`
+	Position     Position               `json:"position"`
+	NewName      string                 `json:"newName"`
+}
+
+type codeActionParams struct {
+	TextDocument textDocumentIdentifier `json:"textDocument"`
+	Range        Range                  `json:"range"`
+	Context      codeActionContext      `json:"context"`
+}
+
+type codeActionContext struct {
+	Diagnostics []Diagnostic `json:"diagnostics"`
 }
 
 type cancelParams struct {
@@ -733,4 +935,166 @@ func decodeTextEdits(raw json.RawMessage) ([]TextEdit, error) {
 		return nil, fmt.Errorf("lsp: decode formatting result: %w", err)
 	}
 	return edits, nil
+}
+
+// decodeReferences converts a textDocument/references result into locations.
+// null yields (nil, nil).
+func decodeReferences(raw json.RawMessage) ([]Location, error) {
+	raw = bytes.TrimSpace(raw)
+	if isJSONNull(raw) {
+		return nil, nil
+	}
+	if raw[0] != '[' {
+		return nil, fmt.Errorf("lsp: decode references result: unexpected JSON %s", raw)
+	}
+	var locations []Location
+	if err := json.Unmarshal(raw, &locations); err != nil {
+		return nil, fmt.Errorf("lsp: decode references: %w", err)
+	}
+	return locations, nil
+}
+
+// decodeRename converts a textDocument/rename result into a workspace edit.
+//
+// A null result is an error: some servers answer null when the symbol cannot
+// be renamed (for example a method that implements an interface method), and
+// reporting that as an empty edit made the editor claim a successful rename.
+func decodeRename(raw json.RawMessage) (*WorkspaceEdit, error) {
+	raw = bytes.TrimSpace(raw)
+	if isJSONNull(raw) {
+		return nil, errors.New("lsp: rename returned no workspace edit")
+	}
+	if raw[0] != '{' {
+		return nil, fmt.Errorf("lsp: decode rename result: unexpected JSON %s", raw)
+	}
+	var edit WorkspaceEdit
+	if err := json.Unmarshal(raw, &edit); err != nil {
+		return nil, fmt.Errorf("lsp: decode rename: %w", err)
+	}
+	return &edit, nil
+}
+
+// decodeCodeActions converts a textDocument/codeAction result into actions.
+//
+// The result is a union: every entry is either a CodeAction object (which may
+// also carry a Command) or a bare Command. A bare Command is normalized into a
+// CodeAction whose Command is set, so callers only need one shape.
+func decodeCodeActions(raw json.RawMessage) ([]CodeAction, error) {
+	raw = bytes.TrimSpace(raw)
+	if isJSONNull(raw) {
+		return nil, nil
+	}
+	if raw[0] != '[' {
+		return nil, fmt.Errorf("lsp: decode code action result: unexpected JSON %s", raw)
+	}
+	var items []json.RawMessage
+	if err := json.Unmarshal(raw, &items); err != nil {
+		return nil, fmt.Errorf("lsp: decode code action result: %w", err)
+	}
+	actions := make([]CodeAction, 0, len(items))
+	for _, item := range items {
+		item = bytes.TrimSpace(item)
+		if isJSONNull(item) || item[0] != '{' {
+			continue
+		}
+		action, err := decodeCodeActionItem(item)
+		if err != nil {
+			return nil, err
+		}
+		if action.Title == "" {
+			continue
+		}
+		actions = append(actions, action)
+	}
+	return actions, nil
+}
+
+// decodeCodeActionItem decodes one entry of a CodeAction[] result.
+//
+// CodeAction.command is a Command object while a bare Command's command is a
+// string, so the JSON shape of the field decides which branch this entry is.
+func decodeCodeActionItem(raw json.RawMessage) (CodeAction, error) {
+	var wire struct {
+		Title       string          `json:"title"`
+		Kind        string          `json:"kind"`
+		Diagnostics []Diagnostic    `json:"diagnostics"`
+		Edit        *WorkspaceEdit  `json:"edit"`
+		Command     json.RawMessage `json:"command"`
+		Arguments   []any           `json:"arguments"`
+	}
+	if err := json.Unmarshal(raw, &wire); err != nil {
+		return CodeAction{}, fmt.Errorf("lsp: decode code action: %w", err)
+	}
+	action := CodeAction{Title: wire.Title, Kind: wire.Kind, Diagnostics: wire.Diagnostics, Edit: wire.Edit}
+	command := bytes.TrimSpace(wire.Command)
+	switch {
+	case len(command) > 0 && command[0] == '{':
+		var cmd Command
+		if err := json.Unmarshal(command, &cmd); err != nil {
+			return CodeAction{}, fmt.Errorf("lsp: decode code action command: %w", err)
+		}
+		if cmd.Title == "" {
+			cmd.Title = wire.Title
+		}
+		action.Command = &cmd
+	case len(command) > 0 && command[0] == '"':
+		var id string
+		if err := json.Unmarshal(command, &id); err != nil {
+			return CodeAction{}, fmt.Errorf("lsp: decode code action command: %w", err)
+		}
+		action.Command = &Command{Title: wire.Title, Command: id, Arguments: wire.Arguments}
+	}
+	return action, nil
+}
+
+// decodeDocumentSymbols converts a textDocument/documentSymbol result into the
+// hierarchical DocumentSymbol form.
+//
+// The result is a union: DocumentSymbol[] (with range/selectionRange and
+// children) or the legacy flat SymbolInformation[] (with location). Both
+// shapes decode into []DocumentSymbol without an error, but SymbolInformation
+// entries leave every range zeroed, which sent Ctrl+F12 to line 1, so the
+// shape is detected per entry instead of guessed from a failed unmarshal.
+func decodeDocumentSymbols(raw json.RawMessage) ([]DocumentSymbol, error) {
+	raw = bytes.TrimSpace(raw)
+	if isJSONNull(raw) {
+		return nil, nil
+	}
+	if raw[0] != '[' {
+		return nil, fmt.Errorf("lsp: decode document symbols: unexpected JSON %s", raw)
+	}
+	var items []json.RawMessage
+	if err := json.Unmarshal(raw, &items); err != nil {
+		return nil, fmt.Errorf("lsp: decode document symbols: %w", err)
+	}
+	symbols := make([]DocumentSymbol, 0, len(items))
+	for _, item := range items {
+		item = bytes.TrimSpace(item)
+		if isJSONNull(item) || item[0] != '{' {
+			continue
+		}
+		var probe struct {
+			Location *Location `json:"location"`
+		}
+		if err := json.Unmarshal(item, &probe); err != nil {
+			return nil, fmt.Errorf("lsp: decode document symbol: %w", err)
+		}
+		if probe.Location != nil {
+			var info SymbolInformation
+			if err := json.Unmarshal(item, &info); err != nil {
+				return nil, fmt.Errorf("lsp: decode symbol information: %w", err)
+			}
+			symbols = append(symbols, DocumentSymbol{
+				Name: info.Name, Kind: info.Kind, Detail: info.ContainerName,
+				Range: info.Location.Range, SelectionRange: info.Location.Range,
+			})
+			continue
+		}
+		var symbol DocumentSymbol
+		if err := json.Unmarshal(item, &symbol); err != nil {
+			return nil, fmt.Errorf("lsp: decode document symbol: %w", err)
+		}
+		symbols = append(symbols, symbol)
+	}
+	return symbols, nil
 }

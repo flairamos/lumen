@@ -54,6 +54,7 @@ type Client struct {
 	mu                sync.Mutex
 	pending           map[int64]chan callResult
 	diagnostics       map[string]diagnosticsSnapshot
+	versions          map[string]int
 	folders           []WorkspaceFolder
 	formattingOptions FormattingOptions
 	terminatedErr     error
@@ -158,6 +159,7 @@ func newClient(conn io.ReadWriteCloser) *Client {
 		conn:              conn,
 		pending:           make(map[int64]chan callResult),
 		diagnostics:       make(map[string]diagnosticsSnapshot),
+		versions:          make(map[string]int),
 		formattingOptions: FormattingOptions{TabSize: 4, InsertSpaces: false},
 		readDone:          make(chan struct{}),
 	}
@@ -283,13 +285,20 @@ func (c *Client) Shutdown(ctx context.Context) error {
 // succeeds.
 func (c *Client) Initialize(ctx context.Context, rootPath string) (*InitializeResult, error) {
 	params, folders := makeInitializeParams(rootPath)
-	raw, err := c.call(ctx, methodInitialize, params)
-	if err != nil {
-		return nil, err
-	}
+	// Record the advertised folders before the request: a server may ask
+	// workspace/workspaceFolders or workspace/configuration while it is still
+	// processing initialize, and those answers must already describe the
+	// workspace that was just announced.
 	c.mu.Lock()
 	c.folders = folders
 	c.mu.Unlock()
+	raw, err := c.call(ctx, methodInitialize, params)
+	if err != nil {
+		c.mu.Lock()
+		c.folders = nil
+		c.mu.Unlock()
+		return nil, err
+	}
 
 	result := &InitializeResult{Capabilities: ServerCapabilities{PositionEncoding: PositionEncodingUTF16}}
 	if !isJSONNull(raw) {
@@ -325,7 +334,11 @@ func (c *Client) DidOpen(uri, languageID string, version int, text string) error
 			Text:       text,
 		},
 	}
-	return c.notify(methodDidOpen, params)
+	if err := c.notify(methodDidOpen, params); err != nil {
+		return err
+	}
+	c.markDocumentChanged(uri, version)
+	return nil
 }
 
 // DidChangeFull sends a textDocument/didChange notification carrying the full
@@ -335,7 +348,36 @@ func (c *Client) DidChangeFull(uri string, version int, text string) error {
 		TextDocument:   versionedTextDocumentIdentifier{URI: uri, Version: version},
 		ContentChanges: []textDocumentContentChangeEvent{{Text: text}},
 	}
-	return c.notify(methodDidChange, params)
+	if err := c.notify(methodDidChange, params); err != nil {
+		return err
+	}
+	c.markDocumentChanged(uri, version)
+	return nil
+}
+
+// DidChangeIncremental sends a textDocument/didChange notification with a set
+// of ranged edits. Offsets are byte offsets in the document text; they are
+// converted to LSP UTF-16 positions before sending.
+func (c *Client) DidChangeIncremental(uri string, version int, text string, changes []TextDocumentContentChangeEvent) error {
+	converted := make([]textDocumentContentChangeEvent, 0, len(changes))
+	for _, ch := range changes {
+		converted = append(converted, textDocumentContentChangeEvent{
+			Range: func() *Range {
+				r := lspRangeForBytes(text, ch.Start, ch.End)
+				return &r
+			}(),
+			Text: ch.NewText,
+		})
+	}
+	params := didChangeTextDocumentParams{
+		TextDocument:   versionedTextDocumentIdentifier{URI: uri, Version: version},
+		ContentChanges: converted,
+	}
+	if err := c.notify(methodDidChange, params); err != nil {
+		return err
+	}
+	c.markDocumentChanged(uri, version)
+	return nil
 }
 
 // DidSave sends a textDocument/didSave notification.
@@ -347,7 +389,14 @@ func (c *Client) DidSave(uri string) error {
 // DidClose sends a textDocument/didClose notification.
 func (c *Client) DidClose(uri string) error {
 	params := didCloseTextDocumentParams{TextDocument: textDocumentIdentifier{URI: uri}}
-	return c.notify(methodDidClose, params)
+	if err := c.notify(methodDidClose, params); err != nil {
+		return err
+	}
+	c.ClearDiagnostics(uri)
+	c.mu.Lock()
+	delete(c.versions, uri)
+	c.mu.Unlock()
+	return nil
 }
 
 // Hover requests hover information at the zero-based line and UTF-16 character.
@@ -394,6 +443,62 @@ func (c *Client) Formatting(ctx context.Context, uri string) ([]TextEdit, error)
 		return nil, err
 	}
 	return decodeTextEdits(raw)
+}
+
+// References returns all locations referencing the symbol at the position.
+func (c *Client) References(ctx context.Context, uri string, line, character int, includeDeclaration bool) ([]Location, error) {
+	raw, err := c.call(ctx, methodReferences, referenceParams{
+		TextDocument: textDocumentIdentifier{URI: uri},
+		Position:     Position{Line: line, Character: character},
+		Context:      referenceContext{IncludeDeclaration: includeDeclaration},
+	})
+	if err != nil {
+		return nil, err
+	}
+	return decodeReferences(raw)
+}
+
+// Rename requests the workspace edits that rename the symbol at the position.
+// A null result is reported as an error because it means the server refused
+// the rename.
+func (c *Client) Rename(ctx context.Context, uri string, line, character int, newName string) (*WorkspaceEdit, error) {
+	raw, err := c.call(ctx, methodRename, renameParams{
+		TextDocument: textDocumentIdentifier{URI: uri},
+		Position:     Position{Line: line, Character: character},
+		NewName:      newName,
+	})
+	if err != nil {
+		return nil, err
+	}
+	return decodeRename(raw)
+}
+
+// CodeAction returns Quick Fixes available for the given range.
+func (c *Client) CodeAction(ctx context.Context, uri string, r Range, diagnostics []Diagnostic) ([]CodeAction, error) {
+	if diagnostics == nil {
+		diagnostics = []Diagnostic{}
+	}
+	raw, err := c.call(ctx, methodCodeAction, codeActionParams{
+		TextDocument: textDocumentIdentifier{URI: uri},
+		Range:        r,
+		Context:      codeActionContext{Diagnostics: diagnostics},
+	})
+	if err != nil {
+		return nil, err
+	}
+	return decodeCodeActions(raw)
+}
+
+// DocumentSymbol returns the document's symbols, preferring the hierarchical
+// DocumentSymbol[] form and accepting the flat SymbolInformation[] fallback.
+func (c *Client) DocumentSymbol(ctx context.Context, uri string) ([]DocumentSymbol, error) {
+	raw, err := c.call(ctx, methodDocumentSymbol, struct {
+		TextDocument textDocumentIdentifier `json:"textDocument"`
+	}{TextDocument: textDocumentIdentifier{URI: uri}})
+	if err != nil {
+		return nil, err
+	}
+	return decodeDocumentSymbols(raw)
 }
 
 // SetFormattingOptions changes the options sent by Formatting. A TabSize below
@@ -638,6 +743,11 @@ func (c *Client) serverRequestResult(method string, params json.RawMessage) any 
 		}
 		return folders
 	case methodWorkspaceConfiguration:
+		// The result must be an array with one settings object per requested
+		// item. Lumen has no per-section gopls settings of its own, so every
+		// answer is an empty object: that means "no overrides" and keeps
+		// gopls on its defaults. Returning null (or skipping the reply) makes
+		// some servers wait for the full initialize timeout instead.
 		var request struct {
 			Items []json.RawMessage `json:"items"`
 		}

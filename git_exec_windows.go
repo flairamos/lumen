@@ -6,12 +6,29 @@ import (
 	"bytes"
 	"context"
 	"fmt"
+	"os"
 	"os/exec"
 	"sort"
 	"strings"
 	"syscall"
 	"time"
 )
+
+// gitWaitDelay bounds how long exec waits for inherited stdout/stderr handles
+// after git itself has exited. Hooks and credential helpers can spawn children
+// that keep those handles open; without this the command would hang past its
+// context deadline and leave a.gitBusy true forever.
+const gitWaitDelay = 2 * time.Second
+
+// gitEnv returns the environment for git children. A windowless GUI must never
+// let git open an interactive credential prompt: the prompt would either block
+// until the timeout or steal keyboard focus from the editor.
+func gitEnv() []string {
+	return append(os.Environ(),
+		"GIT_TERMINAL_PROMPT=0",
+		"GCM_INTERACTIVE=never",
+	)
+}
 
 // loadGitStatus discovers the enclosing repository and reads its working-tree
 // status. Errors are returned as friendly text; an absent .git directory is not
@@ -28,7 +45,9 @@ func loadGitStatus(root string) (repo bool, repoRoot, branch string, ahead, behi
 	if b, err := runGit(root, "rev-parse", "--abbrev-ref", "HEAD"); err == nil {
 		branch = strings.TrimSpace(b)
 	}
-	out, err := runGit(root, "status", "--porcelain=v1", "-b")
+	// -z is mandatory: quoted paths cannot be opened or staged. It also makes
+	// rename entries carry their source as a second NUL-separated field.
+	out, err := runGit(root, "status", "--porcelain=v1", "-z", "--branch")
 	if err != nil {
 		return true, repoRoot, branch, 0, 0, nil, "Git 状态读取失败: " + shortGitError(err)
 	}
@@ -88,6 +107,35 @@ func loadBranchRefs(root, prefix string, remote bool) []gitBranch {
 	return branches
 }
 
+// loadGitDiff returns the unified diff of a path list. staged selects the index
+// (git diff --cached) instead of the working tree. Renames pass both the new
+// and the original path so git can render the rename as such. quotePath=false
+// keeps non-ASCII header names readable in the rename note, and
+// --literal-pathspecs stops a bracketed filename like "a[1].txt" from matching
+// "a1.txt".
+func loadGitDiff(root string, paths []string, staged bool) (string, error) {
+	args := []string{"--literal-pathspecs", "-c", "core.quotePath=false", "diff", "--no-color", "--unified=3"}
+	if staged {
+		args = append(args, "--cached")
+	}
+	args = append(args, "--")
+	args = append(args, paths...)
+	return runGit(root, args...)
+}
+
+// gitPathTracked reports whether git already tracks rel. `git diff` is silent
+// for untracked files, so the caller must confirm a path is untracked before
+// synthesizing a whole-file diff; otherwise any empty diff (binary file, mode
+// change) would be dumped as text. The pathspec is literal so a name with glob
+// characters is not confused with a tracked sibling.
+func gitPathTracked(root, rel string) bool {
+	if rel == "" {
+		return false
+	}
+	_, err := runGitTimeout(root, 5*time.Second, "--literal-pathspecs", "ls-files", "--error-unmatch", "--", rel)
+	return err == nil
+}
+
 // runGit is the short helper used by the status loader.
 func runGit(root string, args ...string) (string, error) {
 	return runGitTimeout(root, 8*time.Second, args...)
@@ -101,11 +149,20 @@ func runGitTimeout(root string, timeout time.Duration, args ...string) (string, 
 	full := append([]string{"-C", root}, args...)
 	cmd := exec.CommandContext(ctx, "git", full...)
 	cmd.SysProcAttr = &syscall.SysProcAttr{HideWindow: true, CreationFlags: 0x08000000}
+	cmd.WaitDelay = gitWaitDelay
+	cmd.Env = gitEnv()
 	var stderr bytes.Buffer
 	cmd.Stderr = &stderr
 	out, err := cmd.Output()
 	if err != nil {
 		msg := strings.TrimSpace(stderr.String())
+		if ctx.Err() == context.DeadlineExceeded {
+			if msg == "" {
+				msg = "git 命令超时"
+			} else {
+				msg = "git 命令超时: " + msg
+			}
+		}
 		if msg == "" {
 			msg = err.Error()
 		}

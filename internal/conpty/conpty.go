@@ -11,6 +11,7 @@ import (
 	"errors"
 	"fmt"
 	"os"
+	"path/filepath"
 	"sort"
 	"strings"
 	"unicode/utf16"
@@ -43,6 +44,16 @@ type Config struct {
 	// resolved through PATH. An empty Command runs the default shell
 	// (COMSPEC on Windows, cmd.exe as a fallback).
 	Command []string
+
+	// CommandLine, when not empty, is passed to CreateProcessW verbatim as the
+	// child's command line and Command is only used to select the executable
+	// (Command[0], or the default shell when it is empty).
+	//
+	// This is the path for shell command lines: shells do not use the
+	// Microsoft C runtime argument rules, so the argv quoting applied to
+	// Command would corrupt anything containing double quotes. Use
+	// ShellCommandLine to build the text for `shell /c line`.
+	CommandLine string
 
 	// Cwd is the working directory of the child process. Empty inherits the
 	// parent's working directory.
@@ -118,6 +129,58 @@ func buildCommandLine(args []string) string {
 		}
 		b.WriteString(quoteWindowsArg(arg))
 	}
+	return b.String()
+}
+
+// commandLine returns the lpCommandLine text CreateProcessW receives: an
+// explicit Config.CommandLine verbatim, otherwise Command quoted with the
+// Microsoft C runtime rules. exe is the resolved executable used as argv[0] on
+// the argv path.
+func commandLine(cfg Config, exe string) string {
+	if cfg.CommandLine != "" {
+		return cfg.CommandLine
+	}
+	argv := append([]string(nil), cfg.Command...)
+	if len(argv) > 0 {
+		argv[0] = exe
+	}
+	return buildCommandLine(argv)
+}
+
+// ShellCommandLine builds a raw command line that runs line through shell the
+// way an interactive prompt does. The result is meant for
+// Config.CommandLine: it carries its own quoting and must not be re-quoted.
+//
+// cmd.exe needs the `shell /d /s /c "<payload>"` form. /S makes the shell
+// strip exactly the first and last quote character of the text after /C and
+// then interpret the remainder unchanged, so quotes the user typed survive
+// (`git commit -m "msg"` reaches the program with its quotes). Quoting the
+// payload with the C runtime rules instead, which is what the argv path has to
+// do, is wrong for a shell: cmd.exe has its own parser and would run
+// `echo \"hi there\"`.
+//
+// Other shells (PowerShell, a Git for Windows bash) parse the text after /C
+// themselves, so the payload is passed through untouched.
+func ShellCommandLine(shell, line string) string {
+	shell = strings.TrimSpace(shell)
+	if shell == "" {
+		shell = "cmd.exe"
+	}
+	var b strings.Builder
+	// Quote the program name so an install path with spaces still resolves.
+	b.WriteString(quoteWindowsArg(shell))
+	name := strings.TrimSuffix(strings.ToLower(filepath.Base(shell)), ".exe")
+	if name != "cmd" {
+		b.WriteString(" /c ")
+		b.WriteString(line)
+		return b.String()
+	}
+	b.WriteString(" /d /s /c ")
+	// Exactly one pair of quotes around an otherwise untouched payload: /s
+	// removes this pair and keeps everything else, including typed quotes.
+	b.WriteByte('"')
+	b.WriteString(line)
+	b.WriteByte('"')
 	return b.String()
 }
 

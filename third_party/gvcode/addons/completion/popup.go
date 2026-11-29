@@ -115,7 +115,12 @@ type CompletionPopup struct {
 	list       widget.List
 	itemsCount int
 	focused    int
-	labels     []*itemLabel
+	// focusedLabel preserves the selected completion across asynchronous
+	// candidate refreshes. gopls may reorder or replace the list while the popup
+	// is open; keeping the label stable avoids the selection visibly jumping.
+	focusedLabel string
+	labels       []*itemLabel
+	items        []gvcode.CompletionCandidate
 
 	// Size configures the max popup dimensions. If no value
 	// is provided, a reasonable value is set.
@@ -137,10 +142,17 @@ func NewCompletionPopup(editor *gvcode.Editor, cmp gvcode.Completion) *Completio
 
 func (pop *CompletionPopup) Layout(gtx layout.Context, items []gvcode.CompletionCandidate) layout.Dimensions {
 	pop.itemsCount = len(items)
+	pop.items = items
 	pop.update(gtx)
 
-	if !pop.cmp.IsActive() || pop.itemsCount == 0 {
+	if !pop.cmp.IsActive() {
 		pop.reset()
+		return layout.Dimensions{}
+	}
+	if pop.itemsCount == 0 {
+		// An asynchronous completion refresh can briefly hand us an empty list.
+		// Do not reset the list position/focus here: doing so made the popup
+		// visibly jump whenever gopls replied with an interim empty result.
 		return layout.Dimensions{}
 	}
 
@@ -201,6 +213,9 @@ func (pop *CompletionPopup) Layout(gtx layout.Context, items []gvcode.Completion
 }
 
 func (pop *CompletionPopup) updateSelection(direction int) {
+	if len(pop.items) == 0 || pop.focused < 0 || pop.focused >= len(pop.items) {
+		return
+	}
 	pop.labels[pop.focused].selected = false
 	if direction < 0 {
 		pop.focused = max(pop.focused+direction, 0)
@@ -209,6 +224,7 @@ func (pop *CompletionPopup) updateSelection(direction int) {
 	}
 
 	pop.labels[pop.focused].selected = true
+	pop.focusedLabel = pop.items[pop.focused].Label
 
 	// Keep some items visible around the focused item for context
 	const contextItems = 2
@@ -238,6 +254,7 @@ func (pop *CompletionPopup) updateSelection(direction int) {
 
 func (pop *CompletionPopup) reset() {
 	pop.focused = 0
+	pop.focusedLabel = ""
 	pop.labels = pop.labels[:0]
 	pop.list.ScrollTo(0)
 	pop.editor.RemoveCommands(pop)
@@ -318,6 +335,16 @@ func (pop *CompletionPopup) update(gtx layout.Context) {
 	}
 
 	if len(pop.labels) > 0 {
+		// Keep the same completion selected while an asynchronous refresh
+		// replaces/reorders the candidate list.
+		if pop.focusedLabel != "" {
+			for i, c := range pop.items {
+				if c.Label == pop.focusedLabel {
+					pop.focused = i
+					break
+				}
+			}
+		}
 		pop.focused = min(pop.focused, len(pop.labels)-1)
 		// Clear all selected states before setting the focused one
 		// to avoid multiple items appearing selected when labels are reused
@@ -325,6 +352,9 @@ func (pop *CompletionPopup) update(gtx layout.Context) {
 			lbl.selected = false
 		}
 		pop.labels[pop.focused].selected = true
+		if pop.focusedLabel == "" && pop.focused < len(pop.items) {
+			pop.focusedLabel = pop.items[pop.focused].Label
+		}
 	}
 
 }

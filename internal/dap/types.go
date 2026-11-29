@@ -151,6 +151,14 @@ type ExitedEvent struct {
 // TerminatedEvent is the body of a "terminated" event.
 type TerminatedEvent struct{}
 
+// BreakpointEvent is the body of a "breakpoint" event. The adapter sends it
+// when a breakpoint is added, changed or removed outside a setBreakpoints
+// response, for example when Delve binds a pending breakpoint to real code.
+type BreakpointEvent struct {
+	Reason     string     `json:"reason,omitempty"`
+	Breakpoint Breakpoint `json:"breakpoint"`
+}
+
 // InitializedEvent is the body of an "initialized" event.
 type InitializedEvent struct{}
 
@@ -192,6 +200,13 @@ func (e Event) Output() (OutputEvent, error) {
 func (e Event) Exited() (ExitedEvent, error) {
 	var out ExitedEvent
 	err := e.decodeEvent(EventExited, &out)
+	return out, err
+}
+
+// Breakpoint decodes e as a "breakpoint" event.
+func (e Event) Breakpoint() (BreakpointEvent, error) {
+	var out BreakpointEvent
+	err := e.decodeEvent(EventBreakpoint, &out)
 	return out, err
 }
 

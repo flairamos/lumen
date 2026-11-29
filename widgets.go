@@ -107,7 +107,8 @@ func strokeRRect(gtx C, r image.Rectangle, col color.NRGBA, radius float32) {
 }
 
 // card paints surface2 with a rounded border and lays out its content inside
-// the given padding.
+// the given padding. The content is clipped to the rounded card so a list that
+// is taller than its card can never paint over the scrim beneath it.
 func (a *App) card(gtx C, w layout.Widget, pad layout.Inset, radius unit.Dp, col, border color.NRGBA) D {
 	sz := gtx.Constraints.Max
 	r := image.Rect(0, 0, sz.X, sz.Y)
@@ -115,6 +116,8 @@ func (a *App) card(gtx C, w layout.Widget, pad layout.Inset, radius unit.Dp, col
 	if border.A != 0 {
 		strokeRRect(gtx, r, border, float32(gtx.Dp(radius)))
 	}
+	rr := clip.UniformRRect(r, int(gtx.Dp(radius)))
+	defer rr.Push(gtx.Ops).Pop()
 	return pad.Layout(gtx, w)
 }
 
@@ -182,9 +185,26 @@ func (a *App) iconButton(gtx C, clk *widget.Clickable, glyph string, size unit.S
 		if clickedState(clk) && onClick != nil {
 			onClick()
 		}
-		return layout.UniformInset(unit.Dp(6)).Layout(gtx, func(gtx C) D {
+		bg := color.NRGBA{}
+		if clk.Hovered() {
+			bg = a.ui.Surface3
+		}
+		if clk.Pressed() {
+			bg = withAlpha(a.ui.Accent, 40)
+		}
+		// The button lives in a Flex header whose Max.Y is the whole remaining
+		// card height. Painting from Max.Y produced a tall rectangle below the
+		// glyph; measure the inset content and paint only its real bounds.
+		macro := op.Record(gtx.Ops)
+		d := layout.UniformInset(unit.Dp(6)).Layout(gtx, func(gtx C) D {
 			return a.txt(glyph, size, col, font.Normal).Layout(gtx)
 		})
+		call := macro.Stop()
+		if bg.A != 0 && d.Size.X > 0 && d.Size.Y > 0 {
+			fillRRect(gtx, image.Rect(0, 0, d.Size.X, d.Size.Y), bg, float32(gtx.Dp(unit.Dp(5))))
+		}
+		call.Add(gtx.Ops)
+		return d
 	})
 }
 

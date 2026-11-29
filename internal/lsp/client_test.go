@@ -45,6 +45,9 @@ type fakeServer struct {
 	dropMu sync.Mutex
 	drop   map[string]bool
 
+	resultMu sync.Mutex
+	results  map[string]any
+
 	requests  chan recordedMessage
 	responses chan receivedResponse
 	done      chan struct{}
@@ -55,6 +58,7 @@ func startFakeServer(conn net.Conn) *fakeServer {
 		conn:      conn,
 		br:        bufio.NewReader(conn),
 		drop:      make(map[string]bool),
+		results:   make(map[string]any),
 		requests:  make(chan recordedMessage, 64),
 		responses: make(chan receivedResponse, 16),
 		done:      make(chan struct{}),
@@ -108,6 +112,12 @@ func (s *fakeServer) serve() {
 }
 
 func (s *fakeServer) resultFor(method string) any {
+	s.resultMu.Lock()
+	override, hasOverride := s.results[method]
+	s.resultMu.Unlock()
+	if hasOverride {
+		return override
+	}
 	switch method {
 	case "initialize":
 		return map[string]any{
@@ -127,6 +137,70 @@ func (s *fakeServer) resultFor(method string) any {
 			"range": map[string]any{
 				"start": map[string]int{"line": 1, "character": 2},
 				"end":   map[string]int{"line": 1, "character": 8},
+			},
+		}}
+	case "textDocument/references":
+		return []map[string]any{
+			{
+				"uri": "file:///C:/work/main.go",
+				"range": map[string]any{
+					"start": map[string]int{"line": 4, "character": 1},
+					"end":   map[string]int{"line": 4, "character": 5},
+				},
+			},
+			{
+				"uri": "file:///C:/work/other.go",
+				"range": map[string]any{
+					"start": map[string]int{"line": 9, "character": 0},
+					"end":   map[string]int{"line": 9, "character": 4},
+				},
+			},
+		}
+	case "textDocument/rename":
+		return map[string]any{
+			"documentChanges": []map[string]any{{
+				"textDocument": map[string]any{"uri": "file:///C:/work/main.go", "version": 3},
+				"edits": []map[string]any{{
+					"range": map[string]any{
+						"start": map[string]int{"line": 1, "character": 2},
+						"end":   map[string]int{"line": 1, "character": 5},
+					},
+					"newText": "renamed",
+				}},
+			}},
+		}
+	case "textDocument/codeAction":
+		return []any{
+			map[string]any{
+				"title": "Add import",
+				"kind":  "quickfix",
+				"edit": map[string]any{
+					"changes": map[string]any{
+						"file:///C:/work/main.go": []map[string]any{{
+							"range": map[string]any{
+								"start": map[string]int{"line": 0, "character": 0},
+								"end":   map[string]int{"line": 0, "character": 0},
+							},
+							"newText": "import \"fmt\"\n",
+						}},
+					},
+				},
+			},
+			map[string]any{"title": "Run test", "command": "gopls.run_tests", "arguments": []any{"x"}},
+		}
+	case "textDocument/documentSymbol":
+		// The legacy flat form: decoding this as DocumentSymbol used to leave a
+		// zero range behind.
+		return []map[string]any{{
+			"name":          "main",
+			"kind":          12,
+			"containerName": "cmd",
+			"location": map[string]any{
+				"uri": "file:///C:/work/main.go",
+				"range": map[string]any{
+					"start": map[string]int{"line": 12, "character": 0},
+					"end":   map[string]int{"line": 12, "character": 4},
+				},
 			},
 		}}
 	case "textDocument/hover":
@@ -193,6 +267,13 @@ func (s *fakeServer) dropMethod(method string) {
 	s.dropMu.Lock()
 	s.drop[method] = true
 	s.dropMu.Unlock()
+}
+
+// setResult overrides the canned result for one request method.
+func (s *fakeServer) setResult(method string, result any) {
+	s.resultMu.Lock()
+	s.results[method] = result
+	s.resultMu.Unlock()
 }
 
 func (s *fakeServer) isDropped(method string) bool {
@@ -402,6 +483,26 @@ func TestInitialize(t *testing.T) {
 		if _, ok := textDocument[provider]; !ok {
 			t.Errorf("textDocument.%s capability is missing", provider)
 		}
+	}
+	codeAction := asMap(t, textDocument["codeAction"], "codeAction")
+	literalSupport := asMap(t, codeAction["codeActionLiteralSupport"], "codeAction.codeActionLiteralSupport")
+	kind := asMap(t, literalSupport["codeActionKind"], "codeActionKind")
+	valueSet := asSlice(t, kind["valueSet"], "codeActionKind.valueSet")
+	if len(valueSet) == 0 {
+		t.Error("codeActionKind.valueSet is empty; spec-compliant servers would never send CodeAction objects")
+	}
+	found := false
+	for _, entry := range valueSet {
+		if entry == "quickfix" {
+			found = true
+		}
+	}
+	if !found {
+		t.Errorf("codeActionKind.valueSet = %v, want it to include quickfix", valueSet)
+	}
+	documentSymbol := asMap(t, textDocument["documentSymbol"], "documentSymbol")
+	if documentSymbol["hierarchicalDocumentSymbolSupport"] != true {
+		t.Errorf("documentSymbol.hierarchicalDocumentSymbolSupport = %v, want true", documentSymbol["hierarchicalDocumentSymbolSupport"])
 	}
 }
 
@@ -942,5 +1043,254 @@ func TestClose(t *testing.T) {
 	}
 	if _, err := client.Completion(context.Background(), "file:///C:/work/main.go", 0, 0); !errors.Is(err, ErrClosed) {
 		t.Errorf("Completion after Close returned %v, want ErrClosed", err)
+	}
+}
+
+func TestReferencesDecode(t *testing.T) {
+	client, server := newPipePair(t)
+	ctx, cancel := callContext(t)
+	defer cancel()
+
+	locations, err := client.References(ctx, "file:///C:/work/main.go", 4, 3, true)
+	if err != nil {
+		t.Fatalf("References: %v", err)
+	}
+	if len(locations) != 2 {
+		t.Fatalf("References returned %d locations, want 2", len(locations))
+	}
+	if locations[1].Range.Start.Line != 9 || locations[1].URI != "file:///C:/work/other.go" {
+		t.Errorf("second location = %+v", locations[1])
+	}
+
+	request := server.waitFor(t, "textDocument/references")
+	var params struct {
+		TextDocument textDocumentIdentifier `json:"textDocument"`
+		Position     Position               `json:"position"`
+		Context      struct {
+			IncludeDeclaration bool `json:"includeDeclaration"`
+		} `json:"context"`
+	}
+	decodeParams(t, request.params, &params)
+	if params.Position.Line != 4 || !params.Context.IncludeDeclaration {
+		t.Errorf("references params = %+v", params)
+	}
+}
+
+func TestRenameDecode(t *testing.T) {
+	client, _ := newPipePair(t)
+	ctx, cancel := callContext(t)
+	defer cancel()
+
+	edit, err := client.Rename(ctx, "file:///C:/work/main.go", 1, 3, "renamed")
+	if err != nil {
+		t.Fatalf("Rename: %v", err)
+	}
+	if len(edit.DocumentChanges) != 1 {
+		t.Fatalf("documentChanges = %d, want 1", len(edit.DocumentChanges))
+	}
+	change := edit.DocumentChanges[0]
+	if change.TextDocument.Version == nil || *change.TextDocument.Version != 3 {
+		t.Errorf("version = %v, want 3", change.TextDocument.Version)
+	}
+	if len(change.Edits) != 1 || change.Edits[0].NewText != "renamed" {
+		t.Errorf("edits = %+v", change.Edits)
+	}
+}
+
+func TestRenameNullResultIsError(t *testing.T) {
+	client, server := newPipePair(t)
+	server.setResult("textDocument/rename", nil)
+	ctx, cancel := callContext(t)
+	defer cancel()
+
+	edit, err := client.Rename(ctx, "file:///C:/work/main.go", 1, 3, "renamed")
+	if err == nil {
+		t.Fatalf("Rename with a null result returned no error (edit %+v)", edit)
+	}
+}
+
+func TestCodeActionUnionDecode(t *testing.T) {
+	client, _ := newPipePair(t)
+	ctx, cancel := callContext(t)
+	defer cancel()
+
+	actions, err := client.CodeAction(ctx, "file:///C:/work/main.go", Range{
+		Start: Position{Line: 1, Character: 0},
+		End:   Position{Line: 1, Character: 2},
+	}, nil)
+	if err != nil {
+		t.Fatalf("CodeAction: %v", err)
+	}
+	if len(actions) != 2 {
+		t.Fatalf("CodeAction returned %d actions, want 2", len(actions))
+	}
+	if actions[0].Edit == nil || actions[0].Kind != "quickfix" {
+		t.Errorf("literal action = %+v", actions[0])
+	}
+	if actions[1].Command == nil || actions[1].Command.Command != "gopls.run_tests" {
+		t.Errorf("command action = %+v", actions[1])
+	}
+}
+
+func TestDocumentSymbolLegacyDecode(t *testing.T) {
+	client, _ := newPipePair(t)
+	ctx, cancel := callContext(t)
+	defer cancel()
+
+	symbols, err := client.DocumentSymbol(ctx, "file:///C:/work/main.go")
+	if err != nil {
+		t.Fatalf("DocumentSymbol: %v", err)
+	}
+	if len(symbols) != 1 {
+		t.Fatalf("DocumentSymbol returned %d symbols, want 1", len(symbols))
+	}
+	symbol := symbols[0]
+	if symbol.SelectionRange.Start.Line != 12 {
+		t.Errorf("selection line = %d, want the location line 12", symbol.SelectionRange.Start.Line)
+	}
+	if symbol.Detail != "cmd" {
+		t.Errorf("detail = %q, want the containerName", symbol.Detail)
+	}
+}
+
+func TestWorkspaceConfigurationAnswer(t *testing.T) {
+	_, server := newPipePair(t)
+	server.sendRequest(21, "workspace/configuration", map[string]any{
+		"items": []any{
+			map[string]any{"section": "gopls"},
+			map[string]any{"section": "build", "scopeUri": "file:///C:/work"},
+		},
+	})
+	response := server.waitResponse(t)
+	var settings []any
+	decodeParams(t, response.result, &settings)
+	if len(settings) != 2 {
+		t.Fatalf("workspace/configuration answer has %d entries, want one per item", len(settings))
+	}
+	for i, entry := range settings {
+		object := asMap(t, entry, fmt.Sprintf("settings[%d]", i))
+		if len(object) != 0 {
+			t.Errorf("settings[%d] = %v, want an empty object", i, object)
+		}
+	}
+
+	// A request without items must still be answered with an (empty) array so
+	// the server is never left waiting for the reply.
+	server.sendRequest(22, "workspace/configuration", nil)
+	response = server.waitResponse(t)
+	if got := strings.TrimSpace(string(response.result)); got != "[]" {
+		t.Errorf("empty workspace/configuration answer = %s, want []", got)
+	}
+}
+
+func TestWorkspaceFoldersBeforeInitialize(t *testing.T) {
+	_, server := newPipePair(t)
+	server.sendRequest(31, "workspace/workspaceFolders", nil)
+	response := server.waitResponse(t)
+	if got := strings.TrimSpace(string(response.result)); got != "[]" {
+		t.Errorf("workspaceFolders before initialize = %s, want []", got)
+	}
+}
+
+func TestWorkspaceFoldersEmptyRoot(t *testing.T) {
+	client, server := newPipePair(t)
+	ctx, cancel := callContext(t)
+	defer cancel()
+	if _, err := client.Initialize(ctx, ""); err != nil {
+		t.Fatalf("Initialize: %v", err)
+	}
+	server.waitFor(t, "initialize")
+	server.sendRequest(32, "workspace/workspaceFolders", nil)
+	response := server.waitResponse(t)
+	if got := strings.TrimSpace(string(response.result)); got != "[]" {
+		t.Errorf("workspaceFolders for an empty root = %s, want []", got)
+	}
+}
+
+func TestPublishDiagnosticsDropsStaleVersions(t *testing.T) {
+	// handlePublishDiagnostics is exercised directly so the drop is observable
+	// without racing the read loop.
+	client := newClient(nil)
+	uri := "file:///C:/work/main.go"
+	var callbacks int
+	client.SetOnDiagnostics(func(string) { callbacks++ })
+	client.mu.Lock()
+	client.versions[uri] = 5
+	client.mu.Unlock()
+
+	client.handlePublishDiagnostics(json.RawMessage(`{
+		"uri": "` + uri + `",
+		"version": 4,
+		"diagnostics": [{"range": {"start": {"line": 0, "character": 0}, "end": {"line": 0, "character": 1}}, "message": "stale"}]
+	}`))
+	if diagnostics := client.Diagnostics(uri); diagnostics != nil {
+		t.Fatalf("stale publish was accepted: %+v", diagnostics)
+	}
+	if callbacks != 0 {
+		t.Fatalf("stale publish invoked the callback %d times, want 0", callbacks)
+	}
+
+	client.handlePublishDiagnostics(json.RawMessage(`{
+		"uri": "` + uri + `",
+		"version": 5,
+		"diagnostics": [{"range": {"start": {"line": 0, "character": 0}, "end": {"line": 0, "character": 1}}, "message": "fresh"}]
+	}`))
+	diagnostics := client.Diagnostics(uri)
+	if len(diagnostics) != 1 || diagnostics[0].Message != "fresh" {
+		t.Fatalf("current publish = %+v, want the fresh diagnostic", diagnostics)
+	}
+	if callbacks != 1 {
+		t.Fatalf("current publish invoked the callback %d times, want 1", callbacks)
+	}
+
+	// A publish without a version has nothing to compare against and must not
+	// be dropped, otherwise servers that omit the version would never show
+	// diagnostics.
+	client.handlePublishDiagnostics(json.RawMessage(`{
+		"uri": "` + uri + `",
+		"diagnostics": [{"range": {"start": {"line": 1, "character": 0}, "end": {"line": 1, "character": 1}}, "message": "unversioned"}]
+	}`))
+	if diagnostics := client.Diagnostics(uri); len(diagnostics) != 1 || diagnostics[0].Message != "unversioned" {
+		t.Fatalf("unversioned publish = %+v, want it accepted", diagnostics)
+	}
+}
+
+func TestDidChangeDropsDiagnosticsSnapshot(t *testing.T) {
+	client, server := newPipePair(t)
+	uri := "file:///C:/work/main.go"
+	updates := make(chan string, 8)
+	client.SetOnDiagnostics(func(updatedURI string) { updates <- updatedURI })
+
+	client.handlePublishDiagnostics(json.RawMessage(`{
+		"uri": "` + uri + `",
+		"version": 2,
+		"diagnostics": [{"range": {"start": {"line": 0, "character": 0}, "end": {"line": 0, "character": 1}}, "message": "undefined"}]
+	}`))
+	waitForDiagnosticsUpdate(t, updates, uri)
+	if len(client.Diagnostics(uri)) != 1 {
+		t.Fatal("diagnostics were not stored before the change")
+	}
+
+	if err := client.DidOpen(uri, "go", 2, "package main\n"); err != nil {
+		t.Fatalf("DidOpen: %v", err)
+	}
+	server.waitFor(t, "textDocument/didOpen")
+	// Opening a document drops any snapshot left over from a previous session
+	// and reports that they are gone.
+	waitForDiagnosticsUpdate(t, updates, uri)
+	if diagnostics := client.Diagnostics(uri); diagnostics != nil {
+		t.Fatalf("Diagnostics after DidOpen = %+v, want nil", diagnostics)
+	}
+	if err := client.DidChangeFull(uri, 3, "package main\n\nfunc main() {}\n"); err != nil {
+		t.Fatalf("DidChangeFull: %v", err)
+	}
+	server.waitFor(t, "textDocument/didChange")
+	// The changed text was never analysed: keeping the old ranges would paint
+	// squiggles over unrelated characters.
+	if diagnostics := client.Diagnostics(uri); diagnostics != nil {
+		t.Fatalf("Diagnostics after didChange = %+v, want nil", diagnostics)
+	}
+	if version, ok := client.DocumentVersion(uri); !ok || version != 3 {
+		t.Fatalf("DocumentVersion = (%d, %v), want (3, true)", version, ok)
 	}
 }

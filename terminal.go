@@ -61,7 +61,8 @@ type terminalPane struct {
 	session    *conpty.Session
 	pid        int
 	argv       []string
-	cwd        string
+	cwd        string // directory typed commands run in
+	runCwd     string // directory of the command started by Run, when different
 	shell      string
 	cols, rows int
 
@@ -83,6 +84,29 @@ type terminalPane struct {
 	follow    bool
 	outHeight int
 	lineHPx   int
+
+	// followOutput keeps a running command's output in view (it is cleared as
+	// soon as the user scrolls up, so reading older output is never fought).
+	followOutput bool
+
+	// Selection over the rendered scrollback. It lives on the UI goroutine and
+	// is expressed in wrap-row / cell coordinates so it follows scrolling.
+	selAnchor, selCursor termPos
+	selActive            bool
+	selDragging          bool
+	selRowBase           int
+	copyClk              widget.Clickable
+
+	// wrapRows caches the scrollback split into rendered rows; wrapVersion and
+	// wrapCols record what the cache was built from.
+	wrapRows    []termRow
+	wrapVersion uint64
+	wrapCols    int
+
+	// cellW is the measured advance of one monospace cell and cellMetric the
+	// layout metric it was measured with.
+	cellW      int
+	cellMetric unit.Metric
 
 	colText, colDim, colErr, colOk, colAccent color.NRGBA
 }
@@ -122,6 +146,7 @@ func newTerminalPane(a *App) *terminalPane {
 	if t.shell == "" {
 		t.shell = "cmd.exe"
 	}
+	t.followOutput = true
 	t.screen.AddSpans(termSpan{text: trText("lumen terminal · 输入命令后回车运行"), fg: t.colDim})
 	return t
 }
@@ -134,28 +159,122 @@ func (t *terminalPane) Focus() {
 	t.mu.Unlock()
 }
 
+// SetCwd changes the directory typed commands run in. It is independent of the
+// directory a Run started (run markers run in the package of the marker), and
+// it only affects commands started after the call. The parent calls this when
+// the workspace is opened or closed; an empty dir falls back to the process
+// working directory.
+func (t *terminalPane) SetCwd(dir string) {
+	t.mu.Lock()
+	t.cwd = strings.TrimSpace(dir)
+	t.mu.Unlock()
+}
+
+// Cwd returns the directory typed commands run in.
+func (t *terminalPane) Cwd() string {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	return t.cwd
+}
+
+// Reload re-reads the configured shell so a settings change is picked up by the
+// next command instead of requiring a restart. An empty shell keeps the current
+// one, which matters when the setting is cleared while a session is open.
+func (t *terminalPane) Reload(shell string) {
+	shell = strings.TrimSpace(shell)
+	if shell == "" {
+		return
+	}
+	t.mu.Lock()
+	t.shell = shell
+	t.mu.Unlock()
+}
+
+// Shell returns the shell typed commands are run with.
+func (t *terminalPane) Shell() string {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	return t.effectiveShellLocked()
+}
+
+// effectiveShellLocked returns the configured shell or its default. mu must be
+// held.
+func (t *terminalPane) effectiveShellLocked() string {
+	if t.shell == "" {
+		return "cmd.exe"
+	}
+	return t.shell
+}
+
 // Run starts argv inside a new ConPTY session running in cwd (empty cwd keeps
-// the pane's working directory). A process that is already running is left
-// alone and an error is reported in the scrollback instead.
-func (t *terminalPane) Run(argv []string, cwd string) {
+// the pane's working directory). It reports whether the process was started; a
+// process that is already running is left alone and an error is reported in the
+// scrollback instead, so callers can avoid announcing a run that never happened.
+func (t *terminalPane) Run(argv []string, cwd string) bool {
 	if len(argv) == 0 || strings.TrimSpace(argv[0]) == "" {
 		t.appendError("terminal: 命令为空")
-		return
+		return false
+	}
+	return t.start(argv, cwd, "")
+}
+
+// RunShell runs line with the configured shell (cmd.exe when unset): the
+// command is executed as `shell /c line`. It reports whether the process was
+// started.
+//
+// The line is passed to the shell as a raw command line (conpty.Config's
+// CommandLine) because shells do not parse the Microsoft C runtime argument
+// rules: quoting it with them would turn `echo "hi there"` into
+// `echo \"hi there\"` inside cmd.exe.
+func (t *terminalPane) RunShell(line string) bool {
+	line = strings.TrimSpace(line)
+	if line == "" {
+		return false
 	}
 	t.mu.Lock()
 	if t.closed || t.session != nil || t.starting {
 		t.mu.Unlock()
 		t.appendError("terminal: 已有进程在运行")
-		return
+		return false
+	}
+	shell := t.effectiveShellLocked()
+	cwd := t.cwd
+	// Echo the command like a shell prompt.
+	t.screen.AddSpans(
+		termSpan{text: "> ", fg: t.colAccent, bold: true},
+		termSpan{text: line, fg: t.colText},
+	)
+	t.mu.Unlock()
+	return t.start([]string{shell}, cwd, conpty.ShellCommandLine(shell, line))
+}
+
+// start launches a session. rawLine, when not empty, is the shell's command
+// line and is handed to the process verbatim; otherwise the argv is quoted for
+// the C runtime. It reports whether the process was started.
+func (t *terminalPane) start(argv []string, cwd, rawLine string) bool {
+	t.mu.Lock()
+	if t.closed || t.session != nil || t.starting {
+		t.mu.Unlock()
+		t.appendError("terminal: 已有进程在运行")
+		return false
 	}
 	if cwd == "" {
 		cwd = t.cwd
 	}
+	// Start at the size the pane is currently laid out at, not at the 100x30
+	// default: the first frames may arrive before SetSize, but every later
+	// command must use the real viewport size.
 	cols, rows := t.cols, t.rows
 	t.starting = true
 	t.mu.Unlock()
 
-	sess, err := conpty.Start(conpty.Config{Command: argv, Cwd: cwd, Cols: cols, Rows: rows})
+	sess, err := conpty.Start(conpty.Config{
+		Command:     argv,
+		CommandLine: rawLine,
+		Cwd:         cwd,
+		Cols:        cols,
+		Rows:        rows,
+	})
 
 	t.mu.Lock()
 	t.starting = false
@@ -164,49 +283,27 @@ func (t *terminalPane) Run(argv []string, cwd string) {
 		t.exit = ""
 		t.screen.AddSpans(termSpan{text: trText("[终端启动失败] ") + err.Error(), fg: t.colErr})
 		t.mu.Unlock()
-		return
+		return false
 	}
 	if t.closed {
 		t.mu.Unlock()
 		_ = sess.Close()
-		return
+		return false
 	}
 	t.session = sess
 	t.running = true
 	t.pid = sess.Pid()
 	t.argv = append([]string(nil), argv...)
-	t.cwd = cwd
+	t.runCwd = cwd
+	// A new command owns the viewport again: show its output even if the user
+	// had scrolled up to read older lines.
+	t.follow = true
+	t.followOutput = true
 	t.err = ""
 	t.exit = ""
 	t.mu.Unlock()
 	go t.readLoop(sess)
-}
-
-// RunShell runs line with the configured shell (cmd.exe when unset): the
-// command is executed as `shell /c line`.
-func (t *terminalPane) RunShell(line string) {
-	line = strings.TrimSpace(line)
-	if line == "" {
-		return
-	}
-	t.mu.Lock()
-	if t.session != nil || t.starting {
-		t.mu.Unlock()
-		t.appendError("terminal: 已有进程在运行")
-		return
-	}
-	shell := t.shell
-	if shell == "" {
-		shell = "cmd.exe"
-	}
-	cwd := t.cwd
-	// Echo the command like a shell prompt.
-	t.screen.AddSpans(
-		termSpan{text: "> ", fg: t.colAccent, bold: true},
-		termSpan{text: line, fg: t.colText},
-	)
-	t.mu.Unlock()
-	t.Run([]string{shell, "/c", line}, cwd)
+	return true
 }
 
 // Send writes text to the running process, exactly as if it had been typed.
@@ -246,6 +343,11 @@ func (t *terminalPane) Close() {
 // SetSize changes the terminal size in character cells. It is applied to the
 // running process immediately; the scrollback reflows on the next granted
 // window size change.
+//
+// The parent calls it every frame, so an unchanged size is ignored and a resize
+// that fails because the session is going away is not reported: appending
+// "session is closed" to the scrollback during the exit window would bury the
+// child's last output.
 func (t *terminalPane) SetSize(cols, rows int) {
 	if cols < 1 {
 		cols = 1
@@ -254,14 +356,22 @@ func (t *terminalPane) SetSize(cols, rows int) {
 		rows = 1
 	}
 	t.mu.Lock()
+	if cols == t.cols && rows == t.rows {
+		t.mu.Unlock()
+		return
+	}
 	t.cols, t.rows = cols, rows
+	t.screen.SetCols(cols)
 	sess := t.session
 	t.mu.Unlock()
 	if sess == nil {
 		return
 	}
 	if err := sess.Resize(cols, rows); err != nil {
-		t.appendError("terminal: " + err.Error())
+		if errors.Is(err, conpty.ErrClosed) || errors.Is(err, conpty.ErrUnsupported) {
+			return
+		}
+		t.noteError("terminal: " + err.Error())
 	}
 }
 
@@ -270,6 +380,15 @@ func (t *terminalPane) Running() bool {
 	t.mu.Lock()
 	defer t.mu.Unlock()
 	return t.session != nil
+}
+
+// Busy reports whether a child process is running or is being started. Callers
+// that announce a run use this to skip the announcement when the pane would
+// reject the command instead.
+func (t *terminalPane) Busy() bool {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	return t.running || t.starting || t.session != nil
 }
 
 // Pid returns the process id of the running child, or zero.
@@ -288,6 +407,12 @@ func (t *terminalPane) readLoop(sess *conpty.Session) {
 		if n > 0 {
 			t.mu.Lock()
 			t.screen.Feed(buf[:n])
+			if t.followOutput {
+				// Keep the newest output visible while the command the user
+				// started is talking; scrollBy clears followOutput as soon as
+				// the user scrolls up, so this never fights a reader.
+				t.follow = true
+			}
 			t.mu.Unlock()
 		}
 		if err != nil {
@@ -295,13 +420,6 @@ func (t *terminalPane) readLoop(sess *conpty.Session) {
 		}
 	}
 	waitErr := sess.Wait()
-
-	code := 0
-	var exitErr *conpty.ExitError
-	failed := errors.As(waitErr, &exitErr)
-	if failed {
-		code = int(exitErr.Code)
-	}
 
 	t.mu.Lock()
 	killed := t.killed
@@ -311,13 +429,22 @@ func (t *terminalPane) readLoop(sess *conpty.Session) {
 		t.pid = 0
 	}
 	t.running = false
+	t.followOutput = false
+	var exitErr *conpty.ExitError
+	isExit := errors.As(waitErr, &exitErr)
 	switch {
 	case killed:
 		t.exit = "已终止"
 		t.screen.AddSpans(termSpan{text: "[终端已终止]", fg: t.colDim})
-	case failed:
-		t.exit = fmt.Sprintf("退出码 %d", code)
-		t.screen.AddSpans(termSpan{text: fmt.Sprintf("[进程已退出，代码 %d]", code), fg: t.colErr})
+	case isExit:
+		// Only an *ExitError carries a status; anything else that failed says
+		// nothing about how the child exited and must not be shown as code 0.
+		code := termExitCodeText(exitErr.Code)
+		t.exit = "退出码 " + code
+		t.screen.AddSpans(termSpan{text: "[进程已退出，代码 " + code + "]", fg: t.colErr})
+	case waitErr != nil:
+		t.exit = "退出状态未知: " + waitErr.Error()
+		t.screen.AddSpans(termSpan{text: "[进程已退出，状态未知] " + waitErr.Error(), fg: t.colErr})
 	default:
 		t.exit = "退出码 0"
 		t.screen.AddSpans(termSpan{text: "[进程已退出]", fg: t.colDim})
@@ -325,6 +452,17 @@ func (t *terminalPane) readLoop(sess *conpty.Session) {
 	t.mu.Unlock()
 
 	_ = sess.Close()
+}
+
+// termExitCodeText formats a Windows process exit code. ConPTY reports the raw
+// DWORD, so `cmd /c exit -1` arrives as 4294967295; printing the signed value
+// the script meant (plus the raw code, which is what debuggers and event
+// viewers show) avoids a "0"-looking status for a failed process.
+func termExitCodeText(code uint32) string {
+	if code > 0x7fffffff {
+		return fmt.Sprintf("%d (0x%08X)", int32(code), code)
+	}
+	return fmt.Sprintf("%d", code)
 }
 
 // appendError records err and adds a red line to the scrollback.
@@ -335,11 +473,18 @@ func (t *terminalPane) appendError(msg string) {
 	t.mu.Unlock()
 }
 
-// busy reports whether a session exists or is being started.
-func (t *terminalPane) busy() bool {
+// noteError records msg for the status strip and adds it to the scrollback only
+// when it differs from the previous error, so a failure that repeats on every
+// frame cannot flood the scrollback.
+func (t *terminalPane) noteError(msg string) {
 	t.mu.Lock()
-	defer t.mu.Unlock()
-	return t.running || t.starting
+	if t.err == msg {
+		t.mu.Unlock()
+		return
+	}
+	t.err = msg
+	t.screen.AddSpans(termSpan{text: msg, fg: t.colErr})
+	t.mu.Unlock()
 }
 
 // applyThemeLocked copies the current UI colours; mu must be held (or the pane
@@ -389,7 +534,7 @@ func (t *terminalPane) Layout(gtx C, a *App) D {
 		gtx.Execute(key.FocusCmd{Tag: &t.input})
 	}
 
-	t.handleKeys(gtx)
+	t.handleKeys(gtx, a)
 
 	sz := gtx.Constraints.Max
 	if sz.X <= 0 || sz.Y <= 0 {
@@ -399,7 +544,7 @@ func (t *terminalPane) Layout(gtx C, a *App) D {
 
 	// Output is read on a background goroutine; keep producing frames while a
 	// child runs so new output reaches the screen without input events.
-	if t.busy() {
+	if t.Busy() {
 		gtx.Execute(op.InvalidateCmd{})
 	}
 
@@ -413,18 +558,26 @@ func (t *terminalPane) Layout(gtx C, a *App) D {
 // handleKeys consumes the keys the pane owns before the input editor sees
 // them: Enter submits, Up/Down walk the history, Ctrl+C interrupts, Ctrl+L
 // clears the scrollback and PageUp/PageDown/Ctrl+Home/Ctrl+End scroll it.
-func (t *terminalPane) handleKeys(gtx C) {
+//
+// Gio removes an event from the queue as soon as it matches a filter, so the
+// Ctrl+C filter is only installed when the pane really wants the keystroke;
+// otherwise the editor's own filter still sees it and copies the selection.
+func (t *terminalPane) handleKeys(gtx C, a *App) {
 	filters := []event.Filter{
 		key.Filter{Focus: &t.input, Name: key.NameEnter},
 		key.Filter{Focus: &t.input, Name: key.NameReturn},
 		key.Filter{Focus: &t.input, Name: key.NameUpArrow},
 		key.Filter{Focus: &t.input, Name: key.NameDownArrow},
-		key.Filter{Focus: &t.input, Name: "C", Required: key.ModShortcut},
 		key.Filter{Focus: &t.input, Name: "L", Required: key.ModShortcut},
 		key.Filter{Focus: &t.input, Name: key.NamePageUp},
 		key.Filter{Focus: &t.input, Name: key.NamePageDown},
 		key.Filter{Focus: &t.input, Name: key.NameHome, Required: key.ModShortcut},
 		key.Filter{Focus: &t.input, Name: key.NameEnd, Required: key.ModShortcut},
+		// Ctrl+Shift+C always copies (selection if present, otherwise all output).
+		key.Filter{Focus: &t.input, Name: "C", Required: key.ModShortcut | key.ModShift},
+	}
+	if t.interceptsCtrlC() {
+		filters = append(filters, key.Filter{Focus: &t.input, Name: "C", Required: key.ModShortcut})
 	}
 	for {
 		ev, ok := gtx.Event(filters...)
@@ -443,7 +596,11 @@ func (t *terminalPane) handleKeys(gtx C) {
 		case key.NameDownArrow:
 			t.historyNext()
 		case "C":
-			t.interrupt()
+			if ke.Modifiers.Contain(key.ModShift) || t.hasSelection() {
+				t.copyTerminalText(gtx, a, true)
+			} else {
+				t.interrupt()
+			}
 		case "L":
 			t.clearScrollback()
 		case key.NamePageUp:
@@ -458,12 +615,26 @@ func (t *terminalPane) handleKeys(gtx C) {
 	}
 }
 
+// interceptsCtrlC reports whether the pane should consume Ctrl+C: while a child
+// runs it means "interrupt", and with nothing selected there is nothing to copy,
+// so clearing the pending line is the most useful action. A selection in an idle
+// pane belongs to the editor's copy command.
+func (t *terminalPane) interceptsCtrlC() bool {
+	if t.hasSelection() {
+		return true
+	}
+	if t.Busy() {
+		return true
+	}
+	return t.input.SelectionLen() == 0
+}
+
 // submitInput handles Enter in the command line.
 func (t *terminalPane) submitInput() {
 	text := t.input.Text()
 	t.input.SetText("")
 	t.recordHistory(text)
-	if t.busy() {
+	if t.Busy() {
 		// Interactive session: send the whole line (including the empty one,
 		// which just presses Enter in the child).
 		t.Send(text + "\r")
@@ -479,7 +650,7 @@ func (t *terminalPane) submitInput() {
 // interrupt sends Ctrl+C to the child, or clears the pending command line when
 // no process is running.
 func (t *terminalPane) interrupt() {
-	if !t.busy() {
+	if !t.Busy() {
 		t.input.SetText("")
 		return
 	}
@@ -493,17 +664,22 @@ func (t *terminalPane) clearScrollback() {
 	t.mu.Unlock()
 	t.scrollTop = 0
 	t.follow = true
+	t.followOutput = true
 }
 
 // recordHistory appends a submitted command to the input history.
 func (t *terminalPane) recordHistory(line string) {
 	line = strings.TrimSpace(line)
+	// Both early returns must reset the draft index: a stale histAt would make
+	// the next Down arrow restore a draft from a previous walk.
 	if line == "" {
 		t.histAt = len(t.history)
+		t.histDraft = ""
 		return
 	}
 	if n := len(t.history); n > 0 && t.history[n-1] == line {
 		t.histAt = len(t.history)
+		t.histDraft = ""
 		return
 	}
 	t.history = append(t.history, line)
@@ -556,6 +732,9 @@ func (t *terminalPane) scrollBy(dy float32) {
 	t.scrollTop += dy
 	if dy < 0 {
 		t.follow = false
+		// The user wants to read older output: do not yank the viewport back
+		// when the running command prints again.
+		t.followOutput = false
 	}
 }
 
@@ -579,6 +758,7 @@ func (t *terminalPane) scrollPage(up bool) {
 			t.scrollTop = 0
 		}
 		t.follow = false
+		t.followOutput = false
 		return
 	}
 	t.scrollTop += step
@@ -588,11 +768,13 @@ func (t *terminalPane) scrollPage(up bool) {
 func (t *terminalPane) scrollToTop() {
 	t.scrollTop = 0
 	t.follow = false
+	t.followOutput = false
 }
 
 // scrollToBottom jumps back to the newest output and resumes following it.
 func (t *terminalPane) scrollToBottom() {
 	t.follow = true
+	t.followOutput = true
 }
 
 // layoutStatus draws the fixed status strip: shell, working directory and the
@@ -608,9 +790,9 @@ func (t *terminalPane) layoutStatus(gtx C, a *App) D {
 	}
 
 	label, col, dotCol := t.statusInfo()
-	hint := "Enter 运行 · ↑↓ 历史 · Ctrl+C 中断 · PgUp/PgDn 回滚"
-	if t.Running() {
-		hint = "Enter 发送 · ↑↓ 历史 · Ctrl+C 中断 · PgUp/PgDn 回滚"
+	hint := "Enter 运行 · ↑↓ 历史 · Ctrl+C 复制/中断 · PgUp/PgDn 回滚"
+	if t.Busy() {
+		hint = "Enter 发送 · ↑↓ 历史 · Ctrl+C 复制/中断 · PgUp/PgDn 回滚"
 	}
 	layout.Inset{Left: unit.Dp(10), Right: unit.Dp(10)}.Layout(gtx, func(gtx C) D {
 		gtx.Constraints.Min.Y = h
@@ -625,7 +807,30 @@ func (t *terminalPane) layoutStatus(gtx C, a *App) D {
 			layout.Rigid(func(gtx C) D {
 				l := a.txt(hint, 10, a.ui.TextFaint, 400)
 				l.MaxLines = 1
+				gtx.Constraints.Max.X = min(gtx.Constraints.Max.X, w*44/100)
 				return l.Layout(gtx)
+			}),
+			layout.Rigid(func(gtx C) D { return D{Size: image.Pt(gtx.Dp(unit.Dp(10)), 0)} }),
+			layout.Rigid(func(gtx C) D {
+				clk := &t.copyClk
+				return clickable(gtx, clk, pointer.CursorPointer, func(gtx C) D {
+					if clickedState(clk) {
+						t.copyTerminalText(gtx, a, true)
+					}
+					copyLabel := "复制输出"
+					if t.hasSelection() {
+						copyLabel = "复制选中"
+					}
+					col := a.ui.TextFaint
+					if clk.Hovered() {
+						col = a.ui.Accent
+					}
+					if clk.Pressed() {
+						col = a.ui.Accent2
+					}
+					return layout.Inset{Left: unit.Dp(4), Right: unit.Dp(4), Top: unit.Dp(2), Bottom: unit.Dp(2)}.Layout(gtx,
+						a.txt(copyLabel, 10, col, 500).Layout)
+				})
 			}),
 		)
 	})
@@ -637,11 +842,13 @@ func (t *terminalPane) layoutStatus(gtx C, a *App) D {
 func (t *terminalPane) statusInfo() (string, color.NRGBA, color.NRGBA) {
 	t.mu.Lock()
 	defer t.mu.Unlock()
-	shell := t.shell
-	if shell == "" {
-		shell = "cmd.exe"
-	}
+	shell := t.effectiveShellLocked()
+	// While a command started by Run runs in another directory (a run marker in
+	// a package), show that directory: it is where the output comes from.
 	cwd := t.cwd
+	if t.running && t.runCwd != "" && t.runCwd != t.cwd {
+		cwd = t.runCwd
+	}
 	scrollNote := ""
 	if !t.follow {
 		scrollNote = " · 回滚中 (Ctrl+End 到底)"
@@ -693,14 +900,16 @@ func (t *terminalPane) layoutOutput(gtx C, a *App) D {
 	}
 	t.outHeight = inner.Dy()
 
-	// Register this viewport as a scroll/click target and drain wheel deltas and
-	// clicks before the frame is laid out.
+	// Register this viewport as a scroll/selection target and drain wheel
+	// deltas, presses and drags before the frame is laid out.
 	func() {
 		defer clip.Rect{Max: sz}.Push(gtx.Ops).Pop()
 		event.Op(gtx.Ops, &t.scrollTag)
+		pointer.CursorText.Add(gtx.Ops)
 	}()
+	cellW := t.cellWidth(gtx, a)
 	for {
-		ev, ok := gtx.Event(pointer.Filter{Target: &t.scrollTag, Kinds: pointer.Scroll | pointer.Press})
+		ev, ok := gtx.Event(pointer.Filter{Target: &t.scrollTag, Kinds: pointer.Scroll | pointer.Press | pointer.Drag | pointer.Release})
 		if !ok {
 			break
 		}
@@ -712,15 +921,47 @@ func (t *terminalPane) layoutOutput(gtx C, a *App) D {
 		case pointer.Scroll:
 			t.scrollBy(pe.Scroll.Y)
 		case pointer.Press:
-			// Clicking the scrollback should let the user type immediately.
+			// Clicking the scrollback should let the user type immediately;
+			// a press also starts a new text selection.
 			gtx.Execute(key.FocusCmd{Tag: &t.input})
+			if pos, ok := t.termPosAt(pe.Position.X, pe.Position.Y, inner, t.lineHPx, cellW); ok {
+				t.selAnchor, t.selCursor = pos, pos
+				t.selActive = false
+				t.selDragging = true
+			}
+		case pointer.Drag:
+			if !t.selDragging {
+				continue
+			}
+			if pos, ok := t.termPosAt(pe.Position.X, pe.Position.Y, inner, t.lineHPx, cellW); ok {
+				t.selCursor = pos
+				if pos != t.selAnchor {
+					t.selActive = true
+				}
+			}
+		case pointer.Release:
+			t.selDragging = false
 		}
 	}
 
+	// Wrap the scrollback into rendered rows: a line longer than the viewport is
+	// continued on the following rows instead of being silently chopped at the
+	// right edge. The row list is rebuilt only when the output or the wrapping
+	// width changed, so a static pane costs nothing per frame.
+	cols := t.wrapColumns(inner.Dx(), cellW)
+
 	t.mu.Lock()
 	defer t.mu.Unlock()
-	lines := t.screen.lines
-	maxScroll := float32(len(lines)*lineH - inner.Dy())
+	if t.wrapVersion != t.screen.version || t.wrapCols != cols {
+		t.wrapRows = t.wrapRows[:0]
+		for _, line := range t.screen.lines {
+			t.wrapRows = wrapTermLine(t.wrapRows, line, cols)
+		}
+		t.wrapVersion = t.screen.version
+		t.wrapCols = cols
+	}
+	rows := t.wrapRows
+	maxScroll := float32(len(rows)*lineH - inner.Dy())
 	if maxScroll < 0 {
 		maxScroll = 0
 	}
@@ -742,19 +983,155 @@ func (t *terminalPane) layoutOutput(gtx C, a *App) D {
 	// row boundary so a half-clipped glyph never appears at the top edge. The
 	// bottom of the content may be left with up to one row of blank space.
 	first := (int(t.scrollTop) + lineH - 1) / lineH
+	t.selRowBase = first
+	selStart, selEnd, hasSel := t.selectionRange()
 	y := 0
-	for i := first; i < len(lines); i++ {
+	for i := first; i < len(rows); i++ {
 		if y+lineH > inner.Dy() {
 			break
 		}
-		line := lines[i]
+		row := rows[i]
+		if hasSel && i >= selStart.row && i <= selEnd.row {
+			from, to := row.from, row.to
+			if i == selStart.row {
+				from = max(from, selStart.cell)
+			}
+			if i == selEnd.row {
+				to = min(to, selEnd.cell)
+			}
+			if to > from {
+				x0 := inner.Min.X + (from-row.from)*cellW
+				x1 := inner.Min.X + (to-row.from)*cellW
+				fillRectPx(gtx, image.Rect(x0, inner.Min.Y+y, x1, inner.Min.Y+y+lineH), withAlpha(a.ui.Accent, 60))
+			}
+		}
 		offset(gtx, image.Pt(inner.Min.X, inner.Min.Y+y), func(gtx C) D {
 			gtx.Constraints = layout.Exact(image.Pt(inner.Dx(), lineH))
-			return t.layoutLine(gtx, a, line)
+			return t.layoutLine(gtx, a, row.line[row.from:row.to])
 		})
 		y += lineH
 	}
 	return D{Size: sz}
+}
+
+// termRow is one rendered row: the [from, to) cell range of one scrollback
+// line. A line that fits the viewport produces a single row; a longer one is
+// split into as many rows as it needs.
+type termRow struct {
+	line termLine
+	from int
+	to   int
+}
+
+// wrapTermLine appends the rows of line to dst. Each row holds at most cols
+// cells and never splits a double-width character between two rows, so the
+// continuation cell of a wide glyph always stays with its lead.
+func wrapTermLine(dst []termRow, line termLine, cols int) []termRow {
+	if cols < 1 {
+		cols = 1
+	}
+	if len(line) == 0 {
+		return append(dst, termRow{line: line})
+	}
+	for from := 0; from < len(line); {
+		// Rows never start on the continuation cell of a wide character.
+		for from < len(line) && line[from].cont {
+			from++
+		}
+		if from >= len(line) {
+			break
+		}
+		to := from + cols
+		if to >= len(line) {
+			to = len(line)
+		} else if line[to].cont {
+			// The cut would fall between the halves of a wide glyph: keep it
+			// whole on this row unless that would leave the row empty.
+			if to-1 > from {
+				to--
+			} else {
+				to++
+			}
+		}
+		dst = append(dst, termRow{line: line, from: from, to: to})
+		from = to
+	}
+	return dst
+}
+
+// wrapColumns returns the number of cells per rendered row: the PTY width,
+// reduced to what the viewport can actually show when the monospace advance is
+// wider than the estimate the size was derived from. Wrapping at the cell count
+// the pane can render means a row is never truncated with an ellipsis in the
+// middle of the output.
+func (t *terminalPane) wrapColumns(widthPx, cellW int) int {
+	cols := t.cols
+	if cols < 1 {
+		cols = termDefaultCols
+	}
+	if cellW < 1 {
+		cellW = 1
+	}
+	if fit := widthPx / cellW; fit > 0 && fit < cols {
+		cols = fit
+	}
+	if cols < 1 {
+		cols = 1
+	}
+	return cols
+}
+
+// cellWidth measures the advance of one monospace cell for the terminal font.
+// The measurement is cached per layout metric; a frame that does not change the
+// DPI or the font size reuses it.
+func (t *terminalPane) cellWidth(gtx C, a *App) int {
+	if t.cellW > 0 && t.cellMetric == gtx.Metric {
+		return t.cellW
+	}
+	// Measure a short run rather than a single glyph: the advance is integral in
+	// a monospace face, so the extra characters keep the rounding error small.
+	const sample = 32
+	style := a.mono(strings.Repeat("M", sample), t.fontSize, a.ui.Text)
+	style.Font = terminalMonoFont()
+	style.MaxLines = 1
+	style.Truncator = ""
+	gtx2 := gtx
+	gtx2.Constraints = layout.Constraints{Max: image.Pt(1<<20, 1<<20)}
+	macro := op.Record(gtx.Ops)
+	dims := style.Layout(gtx2)
+	macro.Stop() // the sample is measured, never painted
+	w := dims.Size.X / sample
+	if w < 1 {
+		w = 1
+	}
+	t.cellW = w
+	t.cellMetric = gtx.Metric
+	return w
+}
+
+// CellCols returns how many character cells fit in widthPx at the current font
+// size. The parent can size the pane with it instead of a fixed dp estimate,
+// which keeps the PTY width and the rendered cell width in sync (the pane wraps
+// at whichever is narrower, but a PTY sized to the real width avoids reflowing
+// output twice).
+func (t *terminalPane) CellCols(gtx C, a *App, widthPx int) int {
+	if a == nil || a.th == nil || widthPx <= 0 {
+		return termDefaultCols
+	}
+	cols := widthPx / t.cellWidth(gtx, a)
+	if cols < 1 {
+		cols = 1
+	}
+	return cols
+}
+
+// CellRows returns how many text rows fit in heightPx.
+func (t *terminalPane) CellRows(gtx C, heightPx int) int {
+	rows := heightPx / t.lineHeightPx(gtx)
+	if rows < 1 {
+		rows = 1
+	}
+	return rows
 }
 
 // terminalRunColor maps an SGR foreground colour onto the current theme. A

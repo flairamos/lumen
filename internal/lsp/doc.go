@@ -45,6 +45,20 @@
 // a snapshot is updated. The callback runs on the read-loop goroutine, so it
 // must not block or call Close.
 //
+// Snapshots are tied to the document version they describe: a didOpen or
+// didChange drops the snapshot for that URI (the analysed text is gone), and a
+// publish whose version is older than the last version sent for the document is
+// ignored. Without that, an editor that maps diagnostic ranges by position would
+// paint stale squiggles over unrelated characters after an edit.
+//
+// # Workspace
+//
+// Initialize records the workspace folders it advertises before sending the
+// initialize request, so a server that asks workspace/workspaceFolders or
+// workspace/configuration while it is still initializing gets an answer that
+// matches the workspace it was told about. workspace/configuration answers an
+// empty settings object per requested item ("no overrides").
+//
 // # Positions
 //
 // Positions are zero-based and, following the LSP default, Character counts

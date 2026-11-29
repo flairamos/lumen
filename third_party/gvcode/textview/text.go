@@ -428,6 +428,14 @@ func (e *TextView) invalidate() {
 	e.valid = false
 }
 
+// ReleaseLayout drops the shaped text and its per-line glyph caches while
+// retaining the buffer, caret, selection, and undo history. Lumen keeps many
+// tabs open; only the visible tab needs the expensive shaped layout.
+func (e *TextView) ReleaseLayout() {
+	e.layouter = lt.NewTextLayout(e.src)
+	e.valid = false
+}
+
 // Set the text of the buffer. It returns the number of runes inserted.
 func (e *TextView) SetText(s string) int {
 	e.src.SetText([]byte(s))

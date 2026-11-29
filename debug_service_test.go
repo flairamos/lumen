@@ -5,6 +5,7 @@ package main
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"net"
 	"os"
 	"os/exec"
@@ -13,6 +14,7 @@ import (
 	"strings"
 	"testing"
 	"time"
+	"unicode/utf8"
 
 	"lumen/internal/dap"
 )
@@ -325,23 +327,31 @@ func TestDebugControllerStartValidation(t *testing.T) {
 		t.Error("Start with missing target: err = nil")
 	}
 
-	dir := t.TempDir()
-	err := c.Start(dir, filepath.Join(dir, "missing-dlv.exe"))
-	if err == nil {
-		t.Fatal("Start with missing dlv: err = nil")
-	}
-	if !strings.Contains(err.Error(), "Delve") && !strings.Contains(err.Error(), "dlv") {
-		t.Errorf("Start error = %q, want it to mention Delve/dlv", err)
-	}
-	if c.Started() || c.Running() {
-		t.Errorf("failed Start left Started=%v Running=%v", c.Started(), c.Running())
-	}
-	if got := c.Status(); got != debugStatusIdle {
-		t.Errorf("Status() after failed Start = %q, want %q", got, debugStatusIdle)
-	}
-	if err := c.Stop(); err != nil {
-		t.Errorf("Stop after failed Start: %v", err)
-	}
+	t.Run("missing dlv", func(t *testing.T) {
+		// A developer machine (or Lumen's own auto-installer) may have dlv in
+		// GOBIN; isolate the resolver so this checks the "no Delve" error path.
+		isolateToolEnv(t)
+		t.Setenv("PATH", t.TempDir())
+		resetGoEnvCache()
+		c := newDebugController()
+		dir := t.TempDir()
+		err := c.Start(dir, filepath.Join(dir, "missing-dlv.exe"))
+		if err == nil {
+			t.Fatal("Start with missing dlv: err = nil")
+		}
+		if !strings.Contains(err.Error(), "Delve") && !strings.Contains(err.Error(), "dlv") {
+			t.Errorf("Start error = %q, want it to mention Delve/dlv", err)
+		}
+		if c.Started() || c.Running() {
+			t.Errorf("failed Start left Started=%v Running=%v", c.Started(), c.Running())
+		}
+		if got := c.Status(); got != debugStatusIdle {
+			t.Errorf("Status() after failed Start = %q, want %q", got, debugStatusIdle)
+		}
+		if err := c.Stop(); err != nil {
+			t.Errorf("Stop after failed Start: %v", err)
+		}
+	})
 
 	// Resolving "dlv" without an explicit path may either find an installed
 	// Delve (common on developer machines) or fail cleanly with a hint.
@@ -603,4 +613,477 @@ func equalInts(a, b []int) bool {
 		}
 	}
 	return true
+}
+
+// --- stop generation / refresh scheduling ---------------------------------
+
+// TestDebugGenerationRejectsLateRefresh reproduces the "late DAP response
+// overwrites newer stop" race: results fetched for an old stop must be dropped
+// once a new stop event bumps the generation.
+func TestDebugGenerationRejectsLateRefresh(t *testing.T) {
+	c := newDebugController()
+	cli := &dap.Client{}
+	const path = `C:\work\main.go`
+
+	c.mu.Lock()
+	c.session = 5
+	c.started = true
+	c.stopped = true
+	c.threadID = 7
+	c.cli = cli
+	c.status = debugStatusRunning
+	gen := c.generationLocked()
+	c.mu.Unlock()
+
+	frames := []dap.StackFrame{{ID: 100, Name: "main.main", Source: dap.Source{Path: path}, Line: 10}}
+	if !c.storeFrames(gen, cli, frames) {
+		t.Fatal("storeFrames rejected a current generation")
+	}
+	if !c.storeScopes(gen, cli, 100, []dap.Scope{{Name: "Locals", VariablesReference: 1000}}) {
+		t.Fatal("storeScopes rejected a current generation")
+	}
+	if !c.storeVariables(gen, cli, 100, 1000, []dap.Variable{{Name: "x", Value: "1"}}) {
+		t.Fatal("storeVariables rejected a current generation")
+	}
+	if got := c.StoppedLineFor(path); got != 9 {
+		t.Fatalf("StoppedLineFor = %d, want 9", got)
+	}
+
+	// A new stop event is exactly what used to invalidate only the frames; the
+	// generation must now discard the in-flight refresh results as well.
+	c.handleEvent(5, dap.Event{
+		Event: dap.EventStopped,
+		Body:  json.RawMessage(`{"reason":"step","threadId":8}`),
+	})
+	if c.storeFrames(gen, cli, []dap.StackFrame{{ID: 200, Name: "stale", Source: dap.Source{Path: path}, Line: 99}}) {
+		t.Error("storeFrames accepted an old generation after a new stop")
+	}
+	if c.storeScopes(gen, cli, 100, []dap.Scope{{Name: "stale"}}) {
+		t.Error("storeScopes accepted an old generation after a new stop")
+	}
+	if c.storeVariables(gen, cli, 100, 1000, []dap.Variable{{Name: "stale", Value: "old"}}) {
+		t.Error("storeVariables accepted an old generation after a new stop")
+	}
+	snap := c.Snapshot()
+	if snap.Frames != nil || snap.Scopes != nil || snap.Variables != nil {
+		t.Errorf("stale refresh data leaked into snapshot: %+v", snap)
+	}
+	if snap.SelectedFrame != 0 || snap.ThreadID != 8 {
+		t.Errorf("new stop state = %+v", snap)
+	}
+	if got := c.StoppedLineFor(path); got != -1 {
+		t.Errorf("StoppedLineFor after new stop = %d, want -1", got)
+	}
+
+	// A refresh issued for a dead session must be rejected too.
+	newGen := c.currentGeneration()
+	c.mu.Lock()
+	c.session++
+	c.mu.Unlock()
+	if c.storeFrames(newGen, cli, frames) {
+		t.Error("storeFrames accepted a frame from a closed session")
+	}
+
+	// Results from a different client are stale even within one generation.
+	c.mu.Lock()
+	c.session++
+	gen2 := c.generationLocked()
+	c.mu.Unlock()
+	if c.storeFrames(gen2, &dap.Client{}, frames) {
+		t.Error("storeFrames accepted data from a replaced DAP client")
+	}
+}
+
+// TestDebugRefreshScheduling checks the per-stop scheduler: one refresh at a
+// time, backed off after failures, reset by a new selection or a new stop.
+func TestDebugRefreshScheduling(t *testing.T) {
+	c := newDebugController()
+	cli := &dap.Client{}
+
+	c.mu.Lock()
+	c.session = 2
+	c.started = true
+	c.stopped = true
+	c.threadID = 3
+	c.cli = cli
+	gen := c.generationLocked()
+	if !c.refreshDueLocked() {
+		t.Error("refreshDueLocked = false for a fresh stop")
+	}
+	c.refresh.inFlight[gen]++
+	if c.refreshDueLocked() {
+		t.Error("refreshDueLocked = true while a refresh is in flight")
+	}
+	delete(c.refresh.inFlight, gen)
+	c.refresh.ok = true
+	if c.refreshDueLocked() {
+		t.Error("refreshDueLocked = true when the stop is already loaded")
+	}
+	c.refresh.ok = false
+	c.refresh.nextTry = time.Now().Add(time.Minute)
+	if c.refreshDueLocked() {
+		t.Error("refreshDueLocked ignored the retry backoff")
+	}
+	c.refresh.nextTry = time.Now().Add(-time.Second)
+	if !c.refreshDueLocked() {
+		t.Error("refreshDueLocked = false after the backoff elapsed")
+	}
+	c.mu.Unlock()
+
+	// A failed scheduled refresh records the error and backs off; a second
+	// failure increases the delay.
+	c.finishRefresh(gen, context.DeadlineExceeded)
+	c.mu.Lock()
+	if c.refresh.ok || c.refresh.err == "" {
+		t.Errorf("after failure: ok=%v err=%q", c.refresh.ok, c.refresh.err)
+	}
+	firstDelay := time.Until(c.refresh.nextTry)
+	if firstDelay <= 0 {
+		t.Errorf("failure did not schedule a retry: %v", firstDelay)
+	}
+	c.mu.Unlock()
+	c.finishRefresh(gen, context.DeadlineExceeded)
+	c.mu.Lock()
+	secondDelay := time.Until(c.refresh.nextTry)
+	if secondDelay <= firstDelay {
+		t.Errorf("backoff did not grow: first=%v second=%v", firstDelay, secondDelay)
+	}
+	c.mu.Unlock()
+
+	// A supersede is not a failure: no error and no backoff.
+	c.mu.Lock()
+	c.refresh.attempts = 4
+	c.refresh.nextTry = time.Now().Add(time.Hour)
+	c.mu.Unlock()
+	c.finishRefresh(gen, errDebugRefreshSuperseded)
+	c.mu.Lock()
+	if c.refresh.err != "" || !c.refresh.nextTry.IsZero() || c.refresh.ok {
+		t.Errorf("supersede state: %+v", c.refresh)
+	}
+	if !c.refreshDueLocked() {
+		t.Error("superseded refresh did not become due again")
+	}
+	c.mu.Unlock()
+
+	// Success clears the error and marks the stop loaded.
+	c.finishRefresh(gen, nil)
+	c.mu.Lock()
+	if !c.refresh.ok || c.refresh.err != "" || !c.refresh.nextTry.IsZero() {
+		t.Errorf("success state: %+v", c.refresh)
+	}
+	c.mu.Unlock()
+
+	// An old generation's completion must not touch the new generation's
+	// scheduler state.
+	c.handleEvent(2, dap.Event{Event: dap.EventContinued})
+	c.mu.Lock()
+	c.refresh.attempts = 2
+	c.refresh.nextTry = time.Now().Add(10 * time.Second)
+	c.mu.Unlock()
+	c.finishRefresh(gen, context.DeadlineExceeded)
+	c.mu.Lock()
+	if c.refresh.attempts != 2 {
+		t.Errorf("stale finishRefresh changed attempts to %d", c.refresh.attempts)
+	}
+	c.mu.Unlock()
+}
+
+// TestDebugRefreshBackoff checks the delay table stays bounded.
+func TestDebugRefreshBackoff(t *testing.T) {
+	cases := []struct {
+		n    int
+		want time.Duration
+	}{
+		{0, 0},
+		{1, debugRefreshBackoffBase},
+		{2, 2 * debugRefreshBackoffBase},
+		{3, 4 * debugRefreshBackoffBase},
+		{4, 8 * debugRefreshBackoffBase},
+		{30, debugRefreshBackoffCap},
+	}
+	for _, tc := range cases {
+		if got := debugRefreshBackoff(tc.n); got != tc.want {
+			t.Errorf("debugRefreshBackoff(%d) = %v, want %v", tc.n, got, tc.want)
+		}
+	}
+}
+
+// --- breakpoint verification ----------------------------------------------
+
+// TestDebugBreakpointVerification checks that adapter verdicts (verified, the
+// resolved line and the warning message) are stored and exposed to the UI.
+func TestDebugBreakpointVerification(t *testing.T) {
+	c := newDebugController()
+	file := filepath.Join(t.TempDir(), "main.go")
+
+	on, err := c.ToggleBreakpoint(file, 12)
+	if err != nil || !on {
+		t.Fatalf("ToggleBreakpoint: on=%v err=%v", on, err)
+	}
+	// Pending before the adapter answers: present, but neither verified nor
+	// rejected.
+	if !c.HasBreakpointAt(file, 11) {
+		t.Error("pending breakpoint missing from HasBreakpointAt")
+	}
+	if c.BreakpointVerifiedAt(file, 11) || c.BreakpointUnverifiedAt(file, 11) {
+		t.Error("pending breakpoint reported as verified/unverified")
+	}
+	if got := c.BreakpointResolvedLineAt(file, 11); got != 11 {
+		t.Errorf("pending BreakpointResolvedLineAt = %d, want 11", got)
+	}
+	if msg, ok := c.BreakpointMessageAt(file, 11); ok || msg != "" {
+		t.Errorf("pending BreakpointMessageAt = %q,%v", msg, ok)
+	}
+	if len(c.Snapshot().BreakpointIssues) != 0 {
+		t.Error("pending breakpoint produced a warning")
+	}
+
+	c.mu.Lock()
+	gen := c.bpSync[file]
+	c.mu.Unlock()
+	// Delve moved the breakpoint from line 12 to line 14.
+	c.applyBreakpointSync(file, gen, []int{12}, &dap.SetBreakpointsResponse{Breakpoints: []dap.Breakpoint{
+		{ID: 31, Verified: true, Line: 14},
+	}}, nil)
+	if !c.BreakpointVerifiedAt(file, 11) || c.BreakpointUnverifiedAt(file, 11) {
+		t.Error("verified breakpoint reported wrong state")
+	}
+	if got := c.BreakpointResolvedLineAt(file, 11); got != 13 {
+		t.Errorf("BreakpointResolvedLineAt = %d, want resolved 13", got)
+	}
+	if len(c.Snapshot().BreakpointIssues) != 0 {
+		t.Error("verified breakpoint produced a warning")
+	}
+
+	// Rejected breakpoints keep the message and are surfaced.
+	if _, err := c.ToggleBreakpoint(file, 20); err != nil {
+		t.Fatal(err)
+	}
+	c.mu.Lock()
+	gen = c.bpSync[file]
+	c.mu.Unlock()
+	c.applyBreakpointSync(file, gen, []int{12, 20}, &dap.SetBreakpointsResponse{Breakpoints: []dap.Breakpoint{
+		{ID: 31, Verified: true, Line: 14},
+		{ID: 32, Verified: false, Line: 20, Message: "no code at line 20"},
+	}}, nil)
+	if !c.BreakpointUnverifiedAt(file, 19) {
+		t.Error("rejected breakpoint not reported as unverified")
+	}
+	if msg, ok := c.BreakpointMessageAt(file, 19); !ok || msg != "no code at line 20" {
+		t.Errorf("BreakpointMessageAt = %q,%v", msg, ok)
+	}
+	issues := c.Snapshot().BreakpointIssues
+	if len(issues) != 1 || issues[0].Line != 20 || issues[0].Message != "no code at line 20" {
+		t.Errorf("BreakpointIssues = %+v", issues)
+	}
+
+	// A response from a superseded request is ignored so a removed/edited
+	// breakpoint cannot regain stale verification.
+	c.mu.Lock()
+	staleGen := c.bpSync[file]
+	c.mu.Unlock()
+	if _, err := c.ToggleBreakpoint(file, 20); err != nil { // remove line 20
+		t.Fatal(err)
+	}
+	c.applyBreakpointSync(file, staleGen, []int{12, 20}, &dap.SetBreakpointsResponse{Breakpoints: []dap.Breakpoint{
+		{ID: 31, Verified: false, Line: 12, Message: "stale"},
+	}}, nil)
+	if c.BreakpointUnverifiedAt(file, 11) {
+		t.Error("stale sync response changed breakpoint state")
+	}
+	if _, ok := c.BreakpointMessageAt(file, 11); ok {
+		t.Error("stale sync response stored a message")
+	}
+
+	// Transport errors are recorded on the affected breakpoints and exposed.
+	c.applyBreakpointSync(file, c.currentBreakpointSync(file), []int{12}, nil, errors.New("adapter gone"))
+	if msg, ok := c.BreakpointMessageAt(file, 11); !ok || !strings.Contains(msg, "adapter gone") {
+		t.Errorf("sync error not surfaced: %q,%v", msg, ok)
+	}
+	if got := c.LastBreakpointError(); !strings.Contains(got, "adapter gone") {
+		t.Errorf("LastBreakpointError = %q", got)
+	}
+
+	// A breakpoint event carries the adapter's own verification state.
+	c.mu.Lock()
+	c.applyBreakpointEventLocked(dap.BreakpointEvent{
+		Reason:     "changed",
+		Breakpoint: dap.Breakpoint{ID: 31, Verified: false, Line: 12, Message: "moved by adapter", Source: dap.Source{Path: file}},
+	})
+	c.mu.Unlock()
+	if msg, _ := c.BreakpointMessageAt(file, 11); msg != "moved by adapter" {
+		t.Errorf("breakpoint event message = %q", msg)
+	}
+
+	// Session teardown forgets everything that belonged to the dead adapter.
+	c.mu.Lock()
+	c.resetBreakpointVerificationLocked()
+	c.mu.Unlock()
+	if c.BreakpointVerifiedAt(file, 11) || c.BreakpointUnverifiedAt(file, 11) {
+		t.Error("teardown kept adapter verification")
+	}
+	if msg, ok := c.BreakpointMessageAt(file, 11); ok || msg != "" {
+		t.Errorf("teardown kept breakpoint message %q", msg)
+	}
+	if !c.HasBreakpointAt(file, 11) {
+		t.Error("teardown dropped the local breakpoints")
+	}
+}
+
+// currentBreakpointSync reads the file's sync generation for tests.
+func (c *debugController) currentBreakpointSync(file string) uint64 {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return c.bpSync[file]
+}
+
+// --- frame selection ------------------------------------------------------
+
+// TestDebugFrameSelection checks that clicking a frame changes the pane's
+// scopes source and the stopped line (no live adapter needed).
+func TestDebugFrameSelection(t *testing.T) {
+	c := newDebugController()
+	const path = `C:\work\main.go`
+
+	c.mu.Lock()
+	c.session = 4
+	c.started = true
+	c.stopped = true
+	c.status = debugStoppedStatus("breakpoint")
+	c.frames = []dap.StackFrame{
+		{ID: 100, Name: "main.main", Source: dap.Source{Path: path}, Line: 10, Column: 0},
+		{ID: 101, Name: "helper", Source: dap.Source{Path: path}, Line: 20, Column: 3},
+	}
+	c.scopes = []dap.Scope{{Name: "Locals", VariablesReference: 1000}}
+	c.mu.Unlock()
+
+	if snap := c.Snapshot(); snap.SelectedFrame != 0 {
+		t.Fatalf("initial SelectedFrame = %d, want 0", snap.SelectedFrame)
+	}
+	if got := c.StoppedLineFor(path); got != 9 {
+		t.Errorf("StoppedLineFor(top frame) = %d, want 9", got)
+	}
+
+	if !c.SelectFrame(1) {
+		t.Fatal("SelectFrame(1) = false")
+	}
+	snap := c.Snapshot()
+	if snap.SelectedFrame != 1 {
+		t.Errorf("SelectedFrame = %d, want 1", snap.SelectedFrame)
+	}
+	if snap.Scopes != nil || snap.Variables != nil {
+		t.Errorf("SelectFrame kept the previous frame's variables: %+v", snap)
+	}
+	if got := c.StoppedLineFor(path); got != 19 {
+		t.Errorf("StoppedLineFor(selected frame) = %d, want 19", got)
+	}
+
+	// Out-of-range selections clamp instead of panicking.
+	c.SelectFrame(99)
+	if snap := c.Snapshot(); snap.SelectedFrame != 1 {
+		t.Errorf("SelectFrame(99) SelectedFrame = %d, want 1", snap.SelectedFrame)
+	}
+	c.SelectFrame(-4)
+	if snap := c.Snapshot(); snap.SelectedFrame != 0 {
+		t.Errorf("SelectFrame(-4) SelectedFrame = %d, want 0", snap.SelectedFrame)
+	}
+
+	// Without frames the selection is ignored.
+	c.mu.Lock()
+	c.frames = nil
+	c.mu.Unlock()
+	if c.SelectFrame(0) {
+		t.Error("SelectFrame succeeded with no frames")
+	}
+}
+
+// TestDebugTabFoldMapping checks the helpers that translate source lines to
+// folded display rows and back.
+func TestDebugTabFoldMapping(t *testing.T) {
+	tab := &Tab{}
+	if got := tab.debugSourceLine(7); got != 7 {
+		t.Errorf("unfolded debugSourceLine = %d, want 7", got)
+	}
+	if got := tab.debugDisplayLine(7); got != 7 {
+		t.Errorf("unfolded debugDisplayLine = %d, want 7", got)
+	}
+
+	// Display rows 0,1,2,3 show source lines 0,1,4,5 (a fold hides 2..3).
+	tab.FoldOrigLines = []int{0, 1, 4, 5}
+	if got := tab.debugSourceLine(2); got != 4 {
+		t.Errorf("folded debugSourceLine(2) = %d, want 4", got)
+	}
+	if got := tab.debugDisplayLine(4); got != 2 {
+		t.Errorf("folded debugDisplayLine(4) = %d, want 2", got)
+	}
+	if got := tab.debugDisplayLine(3); got != 1 {
+		t.Errorf("hidden source line mapped to %d, want the fold row 1", got)
+	}
+	if got := tab.debugDisplayLine(99); got != 3 {
+		t.Errorf("past-the-end source line mapped to %d, want the last row 3", got)
+	}
+}
+
+// --- misc -----------------------------------------------------------------
+
+// TestDebugTruncateRunes checks the UI truncation never splits a UTF-8 rune.
+func TestDebugTruncateRunes(t *testing.T) {
+	cjk := strings.Repeat("测", 10)
+	got := debugTruncate(cjk, 4)
+	if got != strings.Repeat("测", 4)+"…" {
+		t.Errorf("debugTruncate(CJK) = %q", got)
+	}
+	if !utf8.ValidString(got) {
+		t.Errorf("debugTruncate produced invalid UTF-8: %q", got)
+	}
+	if got := debugTruncate("abc", 3); got != "abc" {
+		t.Errorf("debugTruncate exact = %q", got)
+	}
+	if got := debugTruncate("abcd", 3); got != "abc…" {
+		t.Errorf("debugTruncate overflow = %q", got)
+	}
+	if got := debugTruncate("abc", 0); got != "" {
+		t.Errorf("debugTruncate(0) = %q", got)
+	}
+}
+
+// TestDebugLaunchArguments checks the optional argv/env launch API.
+func TestDebugLaunchArguments(t *testing.T) {
+	c := newDebugController()
+	args := c.launchArguments("/tmp/prog", "/tmp", "debug")
+	if _, ok := args["args"]; ok {
+		t.Error("default launch arguments carry program args")
+	}
+	if _, ok := args["env"]; ok {
+		t.Error("default launch arguments carry an environment")
+	}
+	if args["mode"] != "debug" || args["program"] != "/tmp/prog" || args["cwd"] != "/tmp" {
+		t.Errorf("default launch arguments = %#v", args)
+	}
+
+	programArgs := []string{"-listen=:0", "--name=测试"}
+	env := map[string]string{"LUMEN_TEST": "1"}
+	c.SetLaunchOptions(programArgs, env)
+	// The controller must copy the caller's data.
+	programArgs[0] = "mutated"
+	env["LUMEN_TEST"] = "mutated"
+
+	args = c.launchArguments("/tmp/prog", "/tmp", "exec")
+	gotArgs, ok := args["args"].([]string)
+	if !ok || len(gotArgs) != 2 || gotArgs[0] != "-listen=:0" {
+		t.Errorf("launch args = %#v", args["args"])
+	}
+	gotEnv, ok := args["env"].(map[string]string)
+	if !ok || gotEnv["LUMEN_TEST"] != "1" {
+		t.Errorf("launch env = %#v", args["env"])
+	}
+
+	c.SetLaunchOptions(nil, nil)
+	args = c.launchArguments("/tmp/prog", "/tmp", "debug")
+	if _, ok := args["args"]; ok {
+		t.Error("cleared launch arguments still carry program args")
+	}
+	if _, ok := args["env"]; ok {
+		t.Error("cleared launch arguments still carry an environment")
+	}
 }

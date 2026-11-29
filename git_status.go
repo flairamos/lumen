@@ -37,11 +37,16 @@ func shortGitErrorText(s string) string {
 	return last
 }
 
-// gitChange is one entry from `git status --porcelain`.
+// gitChange is one entry from `git status --porcelain=v1 -z`.
 type gitChange struct {
 	Index    byte // index (staged) status
 	Worktree byte // working-tree status
 	Path     string
+	// OrigPath is the source of a staged rename or copy. Porcelain v1 emits the
+	// two paths as separate NUL-separated fields in -z mode; keeping both lets
+	// "unstage" restore the original entry instead of leaving the repository
+	// with a staged delete plus an untracked new file.
+	OrigPath string
 }
 
 // gitBranch is one local or remote branch shown in the source-control sidebar.
@@ -54,8 +59,27 @@ type gitBranch struct {
 	Behind   int
 }
 
+// unmergedPairs lists the porcelain v1 status pairs git reports for a path a
+// merge could not reconcile. Both columns carry a conflict marker, so these
+// entries must never be counted as staged work.
+var unmergedPairs = map[[2]byte]bool{
+	{'D', 'D'}: true, // both deleted
+	{'A', 'U'}: true, // added by us, modified by them
+	{'U', 'D'}: true, // modified by us, deleted by them
+	{'U', 'A'}: true, // deleted by us, modified by them
+	{'D', 'U'}: true, // deleted by us, modified by them
+	{'A', 'A'}: true, // both added
+	{'U', 'U'}: true, // both modified
+}
+
+// Conflicted reports an unmerged entry (UU/AA/DD/...), which needs a manual
+// resolution before it can be committed.
+func (c gitChange) Conflicted() bool {
+	return unmergedPairs[[2]byte{c.Index, c.Worktree}]
+}
+
 func (c gitChange) Staged() bool {
-	return c.Index != ' ' && c.Index != '?'
+	return c.Index != ' ' && c.Index != '?' && !c.Conflicted()
 }
 
 func (c gitChange) Unstaged() bool {
@@ -71,6 +95,31 @@ func (c gitChange) Code() string {
 	return code
 }
 
+// DisplayPath renders a rename/copy as "source → target" so the panel shows
+// where the file came from instead of silently hiding the deletion behind the
+// new name.
+func (c gitChange) DisplayPath() string {
+	if c.OrigPath != "" && c.OrigPath != c.Path {
+		return c.OrigPath + " → " + c.Path
+	}
+	return c.Path
+}
+
+// gitStatusResult is a finished background load. It is applied to App state in
+// one closure on the UI thread so a repaint never observes a half-updated
+// repository.
+type gitStatusResult struct {
+	repo    bool
+	root    string
+	branch  string
+	ahead   int
+	behind  int
+	changes []gitChange
+	local   []gitBranch
+	remote  []gitBranch
+	errText string
+}
+
 // gitSnapshot returns a consistent copy for the UI thread.
 func (a *App) gitSnapshot() (repo bool, root, branch string, changes []gitChange, errText string) {
 	a.gitMu.Lock()
@@ -78,6 +127,15 @@ func (a *App) gitSnapshot() (repo bool, root, branch string, changes []gitChange
 	out := make([]gitChange, len(a.gitChanges))
 	copy(out, a.gitChanges)
 	return a.gitRepo, a.gitRoot, a.gitBranch, out, a.gitErr
+}
+
+// gitIsLoading reports whether a background status load is in flight. The
+// panel uses it to show "读取中…" instead of claiming the tree is clean while
+// the first load is still running.
+func (a *App) gitIsLoading() bool {
+	a.gitMu.Lock()
+	defer a.gitMu.Unlock()
+	return a.gitLoading
 }
 
 // gitMeta returns the remote-tracking counters and background action state.
@@ -103,6 +161,7 @@ func (a *App) clearGitStatus() {
 	a.gitBusy = false
 	a.gitFeedback = ""
 	a.gitClearPending = false
+	a.gitRefreshPending = false
 	a.gitMu.Unlock()
 }
 
@@ -116,13 +175,38 @@ func (a *App) ensureGitLoaded() {
 	need := !a.gitLoaded && !a.gitLoading
 	a.gitMu.Unlock()
 	if need {
-		a.refreshGitStatus()
+		a.gitRequestRefresh()
 	}
 }
 
-// refreshGitStatus asks git for the repository, branch and working-tree state
-// on a background goroutine so large repositories never stall a frame.
-func (a *App) refreshGitStatus() {
+// gitRequestRefresh asks for a fresh status snapshot. It is safe to call on the
+// UI thread (after a save, a workspace change or an external-file change) and
+// it coalesces: if a load is already running the request is remembered in
+// gitRefreshPending and runs as soon as that load finishes, so a save can no
+// longer be lost just because a poll happened to be in flight.
+func (a *App) gitRequestRefresh() {
+	if a.root == "" {
+		a.clearGitStatus()
+		return
+	}
+	a.startGitRefresh(true)
+}
+
+// gitWorkspaceChanged drops the snapshot of the previous workspace and starts
+// loading the new one. It must be called on the UI thread after a.root changes,
+// otherwise the panel would keep showing the old repository's changes.
+func (a *App) gitWorkspaceChanged() {
+	a.clearGitStatus()
+	a.gitRequestRefresh()
+}
+
+// refreshGitStatus is the explicit "刷新" entry point. It behaves like
+// gitRequestRefresh but exists as the stable name the buttons already call.
+func (a *App) refreshGitStatus() { a.gitRequestRefresh() }
+
+// startGitRefresh runs one load on a background goroutine. The result is
+// applied by applyGitStatus on the UI thread.
+func (a *App) startGitRefresh(clearFeedback bool) {
 	root := a.root
 	if root == "" {
 		a.clearGitStatus()
@@ -130,40 +214,69 @@ func (a *App) refreshGitStatus() {
 	}
 	a.gitMu.Lock()
 	if a.gitLoading {
+		a.gitRefreshPending = true
 		a.gitMu.Unlock()
 		return
 	}
 	a.gitLoading = true
+	a.gitRefreshPending = false
+	if clearFeedback {
+		// A stale "已暂存/已提交" line next to freshly loaded data is misleading.
+		a.gitFeedback = ""
+	}
 	a.gitMu.Unlock()
 	go func() {
 		repo, repoRoot, branch, ahead, behind, changes, errText := loadGitStatus(root)
-		localBranches, remoteBranches := loadGitBranches(root)
-		a.gitMu.Lock()
-		if a.root != root {
-			a.gitLoading = false
-			a.gitMu.Unlock()
-			return
-		}
-		a.gitLoading = false
-		a.gitRepo = repo
-		a.gitRoot = repoRoot
-		a.gitBranch = branch
-		a.gitAhead = ahead
-		a.gitBehind = behind
-		a.gitChanges = changes
-		a.gitLocal = localBranches
-		a.gitRemote = remoteBranches
-		a.gitErr = errText
-		a.gitLoaded = true
-		win := a.win
-		a.gitMu.Unlock()
-		// Do not hold gitMu across Invalidate: the UI thread takes the same
-		// lock while painting the status bar, and Invalidate can wait on the
-		// window event channel.
-		if win != nil {
-			win.Invalidate()
-		}
+		local, remote := loadGitBranches(root)
+		a.post(func() {
+			a.applyGitStatus(root, gitStatusResult{
+				repo:    repo,
+				root:    repoRoot,
+				branch:  branch,
+				ahead:   ahead,
+				behind:  behind,
+				changes: changes,
+				local:   local,
+				remote:  remote,
+				errText: errText,
+			})
+		})
 	}()
+}
+
+// applyGitStatus installs a finished load. It runs on the UI thread, so it may
+// read a.root without racing the workspace switcher.
+func (a *App) applyGitStatus(root string, res gitStatusResult) {
+	a.gitMu.Lock()
+	if a.root != root {
+		// The workspace changed while git was running. Drop the stale snapshot
+		// but honour a refresh that was queued for the new workspace meanwhile.
+		pending := a.gitRefreshPending
+		a.gitLoading = false
+		a.gitRefreshPending = false
+		a.gitMu.Unlock()
+		if pending {
+			a.gitRequestRefresh()
+		}
+		return
+	}
+	a.gitLoading = false
+	a.gitRepo = res.repo
+	a.gitRoot = res.root
+	a.gitBranch = res.branch
+	a.gitAhead = res.ahead
+	a.gitBehind = res.behind
+	a.gitChanges = res.changes
+	a.gitLocal = res.local
+	a.gitRemote = res.remote
+	a.gitErr = res.errText
+	a.gitLoaded = true
+	pending := a.gitRefreshPending
+	a.gitRefreshPending = false
+	a.gitMu.Unlock()
+	if pending {
+		a.gitRequestRefresh()
+	}
 }
 
 // gitBranches returns copies of the branch lists for the sidebar.
@@ -187,46 +300,67 @@ func parseBranchTrack(track string) (ahead, behind int) {
 	return ahead, behind
 }
 
-// parseGitStatus turns `git status --porcelain=v1 -b` output into a branch,
-// ahead/behind counters and a file list. It deliberately stays tolerant of
-// unusual/orphan branches.
+// parseGitBranchHeader parses the branch name and ahead/behind counters from
+// the `## ...` header emitted by `git status --branch`.
+func parseGitBranchHeader(b string) (branch string, ahead, behind int) {
+	if i := strings.LastIndex(b, "["); i >= 0 {
+		sync := strings.TrimSuffix(b[i+1:], "]")
+		b = strings.TrimSpace(b[:i])
+		// The ahead/behind values follow their labels; parse explicitly.
+		if i := strings.Index(sync, "ahead "); i >= 0 {
+			ahead = leadingInt(sync[i+6:])
+		}
+		if i := strings.Index(sync, "behind "); i >= 0 {
+			behind = leadingInt(sync[i+7:])
+		}
+	}
+	for _, prefix := range []string{"No commits yet on ", "Initial commit on "} {
+		b = strings.TrimPrefix(b, prefix)
+	}
+	if strings.HasPrefix(b, "HEAD (no branch)") {
+		return "HEAD", ahead, behind
+	}
+	// A tracking header reads "branch...upstream"; only the branch is shown.
+	if i := strings.Index(b, "..."); i >= 0 {
+		b = b[:i]
+	}
+	if f := strings.Fields(b); len(f) > 0 {
+		branch = f[0]
+	}
+	return branch, ahead, behind
+}
+
+// parseGitStatus parses `git status --porcelain=v1 -z --branch` output.
+//
+// The -z form is required for correctness: without it git C-quotes and
+// octal-escapes any path containing spaces, quotes or non-ASCII bytes, so the
+// panel showed escaped names, clicking a row opened a nonexistent path and
+// staging failed on `git add -- "\344\270\255..."`. In -z mode records are
+// NUL-separated literal UTF-8 and a rename/copy takes two fields: the new path
+// followed by the source path.
 func parseGitStatus(out string) (branch string, ahead, behind int, changes []gitChange) {
-	for _, raw := range strings.Split(out, "\n") {
-		line := strings.TrimRight(raw, "\r")
-		if line == "" {
+	fields := strings.Split(out, "\x00")
+	for i := 0; i < len(fields); i++ {
+		rec := fields[i]
+		if rec == "" {
 			continue
 		}
-		if strings.HasPrefix(line, "## ") {
-			b := strings.TrimPrefix(line, "## ")
-			if i := strings.LastIndex(b, "["); i >= 0 {
-				sync := strings.TrimSuffix(b[i+1:], "]")
-				b = strings.TrimSpace(b[:i])
-				// The ahead/behind values follow their labels; parse explicitly.
-				if i := strings.Index(sync, "ahead "); i >= 0 {
-					ahead = leadingInt(sync[i+6:])
-				}
-				if i := strings.Index(sync, "behind "); i >= 0 {
-					behind = leadingInt(sync[i+7:])
-				}
-			}
-			b = strings.TrimPrefix(b, "No commits yet on ")
-			if strings.HasPrefix(b, "HEAD (no branch)") {
-				b = "HEAD"
-			}
-			if i := strings.Index(b, "..."); i >= 0 {
-				b = b[:i]
-			}
-			if f := strings.Fields(b); len(f) > 0 && branch == "" {
-				branch = f[0]
-			}
+		if strings.HasPrefix(rec, "## ") {
+			branch, ahead, behind = parseGitBranchHeader(rec[3:])
 			continue
 		}
-		if len(line) < 4 {
+		// "XY path": two status bytes, a space, then the literal path.
+		if len(rec) < 4 || rec[2] != ' ' {
 			continue
 		}
-		ch := gitChange{Index: line[0], Worktree: line[1], Path: strings.TrimSpace(line[3:])}
-		if i := strings.Index(ch.Path, " -> "); i >= 0 {
-			ch.Path = ch.Path[i+4:]
+		ch := gitChange{Index: rec[0], Worktree: rec[1], Path: rec[3:]}
+		if rec[0] == 'R' || rec[0] == 'C' || rec[1] == 'R' || rec[1] == 'C' {
+			// The source path is a separate field and must be consumed here;
+			// otherwise it would be parsed as another status record.
+			if i+1 < len(fields) {
+				i++
+				ch.OrigPath = fields[i]
+			}
 		}
 		if ch.Path == "" {
 			continue
