@@ -4,6 +4,7 @@ go 1.27.4
 
 require (
 	gioui.org v0.10.3
+	github.com/hinshun/vt10x v0.0.0-20220301184237-5011da428d02
 	github.com/oligo/gvcode v0.8.2
 	golang.org/x/sys v0.50.0
 )

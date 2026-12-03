@@ -1,4 +1,8 @@
-# Lumen
+# Lumen（历史原型说明）
+
+> **本文档与 `docs/index.html` 描述的是早期 HTML 原型，不是当前产品。**
+> 当前 Lumen 是 `internal/app` 下的 Gio Windows 工作台（参见 `docs/ARCHITECTURE.md`），
+> 原型中的无侧栏、覆盖式布局已被 VSCode 式工作台取代。
 
 > 一束光被整形之后，只需要照亮正在发生的那一处。
 

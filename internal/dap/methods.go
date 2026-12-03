@@ -102,16 +102,35 @@ func (c *Client) Launch(ctx context.Context, args map[string]any) (*LaunchRespon
 	return &res, nil
 }
 
-// SetBreakpoints replaces the breakpoints in file with one breakpoint per
-// line. The file path is sent exactly as given (source.path). The returned
-// breakpoints carry the adapter's verified status and resolved lines.
+// BreakpointSpec is one breakpoint to send to the adapter. Condition is the
+// expression the debugger evaluates before stopping; an empty string means an
+// unconditional breakpoint.
+type BreakpointSpec struct {
+	Line      int
+	Condition string
+}
+
+// SetBreakpoints replaces the breakpoints in file with one unconditional
+// breakpoint per line. It is the simple form used by tests and callers that do
+// not need conditions.
 func (c *Client) SetBreakpoints(ctx context.Context, file string, lines []int) (*SetBreakpointsResponse, error) {
+	specs := make([]BreakpointSpec, len(lines))
+	for i, line := range lines {
+		specs[i] = BreakpointSpec{Line: line}
+	}
+	return c.SetBreakpointsWithConditions(ctx, file, specs)
+}
+
+// SetBreakpointsWithConditions sends line + condition pairs. The file path is
+// sent exactly as given (source.path). The returned breakpoints carry the
+// adapter's verified status and resolved lines.
+func (c *Client) SetBreakpointsWithConditions(ctx context.Context, file string, specs []BreakpointSpec) (*SetBreakpointsResponse, error) {
 	if file == "" {
 		return nil, errors.New("dap setBreakpoints: empty source path")
 	}
-	breakpoints := make([]sourceBreakpoint, len(lines))
-	for i, line := range lines {
-		breakpoints[i] = sourceBreakpoint{Line: line}
+	breakpoints := make([]sourceBreakpoint, len(specs))
+	for i, spec := range specs {
+		breakpoints[i] = sourceBreakpoint{Line: spec.Line, Condition: spec.Condition}
 	}
 	body, err := c.send(ctx, "setBreakpoints", setBreakpointsArguments{
 		Source:      Source{Path: file},

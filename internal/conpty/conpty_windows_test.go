@@ -341,9 +341,11 @@ func TestShellCommandLine(t *testing.T) {
 		// pair itself and the typed quotes survive.
 		{"cmd.exe", `echo "hi there"`, `cmd.exe /d /s /c "echo "hi there""`},
 		{"cmd.exe", `dir C:\`, `cmd.exe /d /s /c "dir C:\"`},
-		// Non-cmd shells parse the remainder of the line themselves.
-		{"powershell.exe", `Write-Host "hi"`, `powershell.exe /c Write-Host "hi"`},
-		{`C:\Program Files\PowerShell\7\pwsh.exe`, `Get-Date`, `"C:\Program Files\PowerShell\7\pwsh.exe" /c Get-Date`},
+		// bash and PowerShell use their native command switches.
+		{`C:\Program Files\Git\bin\bash.exe`, `go test ./...`, `"C:\Program Files\Git\bin\bash.exe" -c "go test ./..."`},
+		{"bash.exe", `echo "hi there"`, `bash.exe -c "echo \"hi there\""`},
+		{"powershell.exe", `Write-Host "hi"`, `powershell.exe -NoProfile -Command "Write-Host \"hi\""`},
+		{`C:\Program Files\PowerShell\7\pwsh.exe`, `Get-Date`, `"C:\Program Files\PowerShell\7\pwsh.exe" -NoProfile -Command Get-Date`},
 	}
 	for _, tc := range tests {
 		if got := ShellCommandLine(tc.shell, tc.line); got != tc.want {

@@ -19,51 +19,45 @@
 ## 2. 目录结构
 
 ```
-main.go              命令行参数、窗口创建、DPI 感知、挂起诊断看门狗
-app.go               App 状态、事件循环、快捷键、整体布局（Stack 分层）
-theme.go             设计令牌（UI + Syntax）→ material.Theme + gvcode ColorScheme
-logo.go              Gopher 标志的矢量绘制（标题栏 / 欢迎页 / 关于 / 应用图标同源）
-feedback.go          Toast、忙碌标签、状态栏进度线
-golang.go            Go-only 边界（isGoSource / isGoDocument / requireGoTab）
-goenv.go             GOBIN/GOPATH 解析、状态目录、子进程 Go 环境
-widgets.go           布局/绘制辅助（clickable、card、iconButton、flexFill、文本光学居中…）
-translations.go      中英文界面文案（精确匹配 + 动态状态前缀）
-completion_lsp.go    gopls 补全桥接与补全弹窗（gvcode addons/completion）
-view_shell.go        光轴（header，兼作自定义标题栏）
-window_controls.go   无边框窗口的缩小/放大/关闭按钮与拖动区域
-menu.go              Logo 下拉菜单、菜单图标与工作区树的文件/文件夹图标
-view_status.go       光带、文本输入、图标绘制（search/git/gear/chevron）
-view_overlays.go     全部覆盖式浮层 + 卡片定位
-view_editor.go       编辑器区域、gutter（运行/断点/停止行）、欢迎页
-lexer.go             Go 语法 token、运行标记扫描、parse 诊断
-files.go             标签页、文件读写、文件树、命令面板模型、问题聚合、异步工作区扫描
-find.go              文件内查找/替换/转到行（浮层、匹配高亮、正则与整词）
-editor_lsp.go        gopls 生命周期与编辑器联动（诊断/格式化/定义/异步请求）
-lsp_service.go       gopls 服务层（由 internal/lsp 封装；启动前通知队列、版本化诊断）
-lsp_actions.go       重命名、引用、代码操作、文件符号与通用结果选择器
-completion_lsp.go    gopls 补全桥接（非阻塞请求 + 本地过滤）
-lexers_extra.go      JSON/YAML/TOML/Markdown 行式语法高亮
-tool_setup.go        开发工具检测/自动安装/版本检查与开发环境卡片
-tools_paths.go       统一的工具路径解析缓存（gopls/dlv/staticcheck/rg）
-shell_windows.go     ShellExecute 风格“打开文件/文件夹/链接”（设置与关于）
-shell_other.go       非 Windows 的空实现（保持测试可编译）
-git_diff.go          统一差异视图（异步读取、二进制/未跟踪预览、自动换行）
-debug_service.go     dlv dap 控制器（会话、断点、栈、变量、事件）
-debug_ui.go          调试工具栏、调用栈、变量面板
-terminal.go          ConPTY 终端面板（输入行、历史、滚动、配色）
-ansi.go              termScreen：SGR/CSI 最小 ANSI 解析
-quality.go           go vet / staticcheck 运行与问题解析
-workspace_state.go   最近工作区、打开/切换/关闭工作区、文件夹选择队列
-git_status.go         Git 仓库/分支/ahead-behind/porcelain 状态解析
-git_exec_windows.go   git 子进程（隐藏控制台、stderr 捕获、超时）
-git_actions.go        暂存/提交/获取/拉取/推送的异步动作
-git_ui.go             源代码管理高页面（分支侧栏、分组变更、提交框、同步按钮）
-folderpicker_windows.go Windows 原生文件夹选择器（SHBrowseForFolderW）
-hover_ui.go          LSP 悬停卡片
-folding.go           代码块折叠（Go scanner 找块、折叠显示、只读还原）
-capture_windows.go   -screenshot 的窗口截图（GDI）
-screen_windows.go    光标显示器工作区、DPI、Win32 窗口定位
-third_party/gvcode   gvcode v0.8.2 的最小本地 fork（occurrence 高亮开关）
+main.go                     仅解析命令行参数
+internal/app/               工作台与全部产品代码
+  app.go                    App 状态、事件循环、整体布局、后台任务队列
+  view_shell.go             标题栏、标签页、窗口控件
+  view_workbench.go         Activity Bar / Sidebar / Editor / 底部面板 / Status Bar
+  view_editor.go            编辑器区域、分屏、标签页切换、欢迎页
+  view_overlays.go          浮层遮罩、卡片定位与 overlayStack 绘制入口
+  overlay_stack.go          单一有序浮层表（绘制 / Esc / closeAll / modal）
+  view_status.go            状态栏内容
+  commands.go               命令注册表、快捷键解析/分发
+  theme.go / fonts.go       设计令牌 → material.Theme + gvcode ColorScheme；内置字体
+  widgets.go / menu.go      手绘控件、共享 clickable、Logo 菜单
+  files.go                  标签页、文件读写、文件树、异步工作区扫描
+  folding.go / find.go      代码折叠、查找替换（字节级匹配）
+  autoimport.go / import_picker.go / import_badge.go
+                            自动 import、导入选择器、灯泡徽标
+  goparse_cache.go          单文本共享 Go AST 解析缓存
+  coords.go                 显示行 ↔ 源码行、rune ↔ 字节坐标
+  lexer.go / lexers_extra.go Go/JSON/YAML/TOML/Markdown 语法高亮
+  lsp_service.go / completion_lsp.go / editor_lsp.go / lsp_actions.go
+  hover_ui.go / signature.go gopls 服务层、补全、悬停、签名、代码操作
+  debug_service.go / debug_ui.go
+                            Delve DAP 接入、调试面板与断点 UI
+  git_*.go / merge_*.go / save_conflict.go
+                            Git 状态、动作、diff、三栏合并、保存冲突
+  git_housekeeping.go       .git/info/exclude、临时文件清理、settings.json 忽略
+  terminal.go / terminal_vt.go / ansi.go / terminal_tabs.go
+                            ConPTY、vt10x 全屏 VT、滚动回看与终端标签页
+  workspace_*.go            工作区切换、文件树操作、gitignore、会话恢复
+  drafts.go                 崩溃草稿
+  largefile.go / largeview.go
+                            大文件虚拟只读视图
+  assets/                   图标与内置字体（go:embed）
+internal/lsp                 LSP JSON-RPC 客户端
+internal/dap                 DAP 客户端
+internal/conpty              Windows ConPTY（kill-on-close Job Object）
+internal/searchfiles         ripgrep / git ls-files / gitignore（支持取消）
+third_party/gvcode           gvcode v0.8.2 最小本地 fork
+rsrc_windows_*.syso          Windows 图标资源
 ```
 
 ## 3. 事件循环与布局
@@ -89,11 +83,10 @@ goroutine 上依次执行这些闭包，再开始布局。这一约束避免了�
 
 根布局是一个 `layout.Stack`：
 
-1. 主列：光轴 52dp → 标签行 38dp → 编辑器（Flexed）→ 光带 28dp。
-2. 浮层：当任一浮层打开时叠加全屏点击遮罩 + 卡片；卡片使用 `op.Offset` 绝对定位，
-   **不参与主列布局**，因此打开/关闭不会移动编辑器。底部抽屉是唯一的非模态浮层：
-   只画卡片、不画全屏遮罩，卡片背景自行吞掉点击，因此终端/问题/源代码管理打开时
-   上方代码区仍可点击、输入和运行；抽屉高度四页共用，拖动上沿把手调整。
+1. 工作台列：标题栏 44dp → Activity Bar 48dp + Sidebar + 编辑器列（标签页 35dp →
+   编辑器 → 底部面板）→ 状态栏 28dp。底部面板是主布局的一部分，不是浮层。
+2. 浮层：命令面板、设置、快捷键、查找、差异等模态卡片叠加全屏点击遮罩；卡片使用
+   `op.Offset` 绝对定位，不参与主列布局，因此打开/关闭不会移动编辑器。
 
 覆盖式浮层使用半透明遮罩（黑 55–70% 透明度）和不透明卡片表面、1px 描边与投影来近似原型
 `backdrop-filter: blur()` 的毛玻璃层次。Gio 不提供 CSS 式背景滤镜，卡片保持不透明以保证
@@ -116,14 +109,16 @@ Gio 的事件是帧驱动的；异步来源（LSP 诊断、DAP 事件、ConPTY �
 
 ## 4. 设计令牌与主题
 
-`theme.go` 定义 `UI`（背景/表面/文字/强调色/语义色）和 `Syntax`（关键字、字符串、
-注释、函数、类型……）。深色取原型 `index.html` 的数值；浅色在原值基础上提高了
-对比度（正文/次级/注释/行号），并在浅色下自动压暗用户强调色，保证 WCAG 可读性。
+`internal/app/theme.go` 定义 `UI`（背景/表面/文字/强调色/语义色）和 `Syntax`（关键字、字符串、
+注释、函数、类型、内建标识符、包名……）。深色语义色与编辑器色板对齐 GoLand 的 **Dark**
+方案（橙色关键字、绿色字符串、蓝色包名）；浅色对齐 **IntelliJ Light**（蓝色关键字、
+绿色字符串），浅色下还会压暗注释色与用户强调色，保证 4.5:1 对比度。
 
-`colorScheme()` 把 `Syntax` 转成 gvcode 的 `syntax.ColorScheme`；`newUI()` 的令牌同时
-驱动手绘界面与 `material.Theme`（Palette、字号、字体）。
+`newUI(dark, accent)` 返回 UI 与 Syntax；`newMaterialTheme()` 用同一组令牌生成 material
+调色板，`colorScheme()` 把 Syntax 转成 gvcode 的 `syntax.ColorScheme`。`applyTheme()` 在
+主题/强调色/字体变化时重建两者，并让已打开的编辑器重新取色。
 
-字体通过 `fonts.go` 以 `go:embed` 内置 `assets/fonts/`：界面用 Outfit（300–700），
+字体通过 `internal/app/fonts.go` 以 `go:embed` 内置 `internal/app/assets/fonts/`：界面用 Outfit（300–700），
 代码用 JetBrains Mono（400/500/700）。启动时用这些 face 构建 `text.Shaper` 并赋给
 `material.Theme.Shaper`；typeface 列表仍保留 `Microsoft YaHei UI` 等系统字体作为
 CJK/符号回退，因此离线也有完整中文渲染。
@@ -140,7 +135,7 @@ CJK/符号回退，因此离线也有完整中文渲染。
 - gutter 分三列：最左 `runGutter`（▶ 运行/测试/基准与调试暂停箭头）、`LineNumberProvider` 行号（最少 2 位宽度）、
   右侧 `marksGutter`（左半折叠箭头、右半断点圆点），最后是 `dividerGutter` 的 1px 分界线；运行、断点、
   折叠各自有独立的命中区，点击 ▶ 不会误触折叠，断点也不会压在折叠箭头上；
-- Go 高亮：`lexer.go` 用 `go/scanner` 产出 byte offset → rune offset 的 token，
+- Go 高亮：`internal/app/lexer.go` 用 `go/scanner` 产出 byte offset → rune offset 的 token，
   再传给 `SetSyntaxTokens`（关键字/字符串/数字/注释/函数/类型/内建/运算符）；
 - gutter 点击通过 `gutter.InteractiveGutter.HandleClick` 路由到 `runMarker` 或
   `toggleBreakpoint`。
@@ -186,11 +181,11 @@ List 位置，拖动按行选择并只读取选中范围到剪贴板。编辑器
 
 路径规则与 Go 自身一致：`GOBIN` 优先，未设置时用第一个 `GOPATH/bin`；所有
 `go install` 都由 `envWithGOBIN` 把 `GOBIN`/`GOPATH` 固定到该目录，随后
-`locateInstalledBinary` 先查 GOBIN，再查 PATH 与 GOPATH 树。启动检测在后台执行；
-若 `autoInstallTools` 为真（默认），缺失的 gopls/dlv/staticcheck/rg 会自动排队安装：
-Go 工具走 `go install`，rg 下载官方 Windows 便携版并释放 `rg.exe`，安装结果通过
-channel 回到 UI。安装完成且所有可安装项就绪时工具卡片自动收起；失败保留卡片与
-手动安装/选择程序入口。`go` 本身不可自动下载，卡片会明确提示先安装 Go。
+`locateInstalledBinary` 先查 GOBIN，再查 PATH 与 GOPATH 树。检测只在
+设置 → 工具中手动触发（`checkTools`/`autoInstallTools` 默认关闭）；缺失的
+gopls/dlv/staticcheck/rg 可一键排队安装：Go 工具走 `go install`，rg 下载官方
+Windows 便携版并释放 `rg.exe`，安装结果通过 channel 回到 UI。进度和失败都显示在
+设置面板与状态栏，不再有启动弹窗。`go` 本身不可自动下载，设置会提示先安装 Go。
 
 `<GOPATH>/lumen/state.json` 保存最近工作区（启动时从旧的 `%AppData%\lumen` 迁移）；
 `<GOPATH>/lumen` 也是后续缓存的统一位置，模块缓存仍由 Go 维护在 `GOPATH/pkg/mod`。
@@ -257,7 +252,7 @@ Release 保留，按行/单元格绘制半透明选区；Ctrl+C 优先复制选�
 - 收到 `app.Win32ViewEvent{HWND}` 后，`fitNativeWindow` 先把窗口移到鼠标所在显示器，
   等 DPI 变化落定后用 `SetWindowPos` 按该显示器物理工作区精确调整大小/居中；
   放不下则最大化。尺寸来自 `screen_windows.go` 的 `GetMonitorInfoW` + `GetDpiForMonitor`。
-- `appicon_windows.go` 把 `assets/icon.ico` 写到临时文件后用 `LoadImageW` 载入 16/32px
+- `internal/app/appicon_windows.go` 把 `internal/app/assets/icon.ico` 写到临时文件后用 `LoadImageW` 载入 16/32px
   图标，再以 `WM_SETICON` 写入窗口，因此任务栏和 Alt+Tab 显示 Gopher 标志。
 - `rsrc_windows_amd64.syso` / `rsrc_windows_arm64.syso` 由 `go-winres` 生成，内嵌同一张
   ICO 以及产品/版本信息；`go build` 会自动链接它们，因此资源管理器、开始菜单和

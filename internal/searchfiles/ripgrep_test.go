@@ -1,6 +1,7 @@
 package searchfiles
 
 import (
+	"context"
 	"encoding/base64"
 	"errors"
 	"os"
@@ -148,7 +149,7 @@ func TestRipgrepLive(t *testing.T) {
 	writeTestFile(t, root, "a.txt", "hello\nneedle here\n")
 	writeTestFile(t, root, "b.txt", "nothing\n")
 
-	res, used, err := searchRipgrep(root, rgPath, "needle", Options{})
+	res, used, err := searchRipgrep(context.Background(), root, rgPath, "needle", Options{})
 	if err != nil {
 		t.Fatalf("searchRipgrep: %v", err)
 	}

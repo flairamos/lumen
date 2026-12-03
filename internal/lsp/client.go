@@ -35,6 +35,10 @@ const (
 	closeGrace = time.Second
 	// stderrLimit bounds the captured stderr tail.
 	stderrLimit = 64 << 10
+	// maxConcurrentServerRequests bounds how many server-initiated requests
+	// are handled concurrently, so a misbehaving server cannot make the client
+	// spawn an unbounded number of goroutines.
+	maxConcurrentServerRequests = 8
 )
 
 // Client is a JSON-RPC 2.0 client for a language server.
@@ -50,6 +54,10 @@ type Client struct {
 
 	writeMu sync.Mutex
 	nextID  atomic.Int64
+
+	// serverRequestSlots is the semaphore bounding concurrent handlers for
+	// server-initiated requests. It is never closed.
+	serverRequestSlots chan struct{}
 
 	mu                sync.Mutex
 	pending           map[int64]chan callResult
@@ -156,12 +164,13 @@ func Start(cmd []string, dir string) (*Client, error) {
 
 func newClient(conn io.ReadWriteCloser) *Client {
 	client := &Client{
-		conn:              conn,
-		pending:           make(map[int64]chan callResult),
-		diagnostics:       make(map[string]diagnosticsSnapshot),
-		versions:          make(map[string]int),
-		formattingOptions: FormattingOptions{TabSize: 4, InsertSpaces: false},
-		readDone:          make(chan struct{}),
+		conn:               conn,
+		pending:            make(map[int64]chan callResult),
+		diagnostics:        make(map[string]diagnosticsSnapshot),
+		versions:           make(map[string]int),
+		formattingOptions:  FormattingOptions{TabSize: 4, InsertSpaces: false},
+		serverRequestSlots: make(chan struct{}, maxConcurrentServerRequests),
+		readDone:           make(chan struct{}),
 	}
 	if conn == nil {
 		close(client.readDone)
@@ -407,6 +416,22 @@ func (c *Client) Hover(ctx context.Context, uri string, line, character int) (*H
 		return nil, err
 	}
 	return decodeHover(raw)
+}
+
+// SignatureHelp requests the call signature at the given position.
+func (c *Client) SignatureHelp(ctx context.Context, uri string, line, character int) (*SignatureHelp, error) {
+	raw, err := c.call(ctx, methodSignatureHelp, c.positionParams(uri, line, character))
+	if err != nil {
+		return nil, err
+	}
+	if isJSONNull(raw) {
+		return nil, nil
+	}
+	var help SignatureHelp
+	if err := json.Unmarshal(raw, &help); err != nil {
+		return nil, fmt.Errorf("lsp: decode signature help: %w", err)
+	}
+	return &help, nil
 }
 
 // Definition requests the definition(s) of the symbol at the given position.
@@ -660,7 +685,7 @@ func (c *Client) handleMessage(payload []byte) {
 	}
 	switch {
 	case message.Method != "" && hasID(message.ID):
-		go c.handleServerRequest(message)
+		c.runServerRequest(func() { c.handleServerRequest(message) })
 	case message.Method != "":
 		c.handleNotification(message)
 	default:
@@ -717,8 +742,29 @@ func (c *Client) handleNotification(message wireMessage) {
 	}
 }
 
-// handleServerRequest answers a server-initiated request. The reply is sent on
-// a separate goroutine so the read loop never blocks on a write.
+// runServerRequest answers a server-initiated request with at most
+// maxConcurrentServerRequests handlers in flight. When a slot is free the reply
+// is written on a new goroutine that releases the slot afterwards; when every
+// slot is busy fn runs synchronously on the calling goroutine (the read loop)
+// instead of queueing it or starting yet another goroutine. The semaphore is
+// never closed, so a release can never send on a closed channel, and the
+// synchronous path does not acquire the semaphore, so it cannot deadlock
+// against it.
+func (c *Client) runServerRequest(fn func()) {
+	select {
+	case c.serverRequestSlots <- struct{}{}:
+		go func() {
+			defer func() { <-c.serverRequestSlots }()
+			fn()
+		}()
+	default:
+		fn()
+	}
+}
+
+// handleServerRequest answers a server-initiated request. runServerRequest
+// writes the reply on a separate goroutine when a concurrency slot is
+// available, so the read loop normally never blocks on a write.
 func (c *Client) handleServerRequest(message wireMessage) {
 	response := serverResponse{
 		JSONRPC: jsonRPCVersion,
@@ -870,4 +916,16 @@ func (b *stderrBuffer) String() string {
 	b.mu.Lock()
 	defer b.mu.Unlock()
 	return string(b.data)
+}
+
+// WorkspaceSymbol asks the server for symbols matching query across the
+// workspace. An empty query asks the server for its default listing.
+func (c *Client) WorkspaceSymbol(ctx context.Context, query string) ([]SymbolInformation, error) {
+	raw, err := c.call(ctx, methodWorkspaceSymbol, struct {
+		Query string `json:"query"`
+	}{Query: query})
+	if err != nil {
+		return nil, err
+	}
+	return decodeWorkspaceSymbols(raw)
 }

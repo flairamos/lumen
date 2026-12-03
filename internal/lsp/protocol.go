@@ -38,6 +38,7 @@ const (
 	methodDidSave            = "textDocument/didSave"
 	methodDidClose           = "textDocument/didClose"
 	methodHover              = "textDocument/hover"
+	methodSignatureHelp      = "textDocument/signatureHelp"
 	methodDefinition         = "textDocument/definition"
 	methodCompletion         = "textDocument/completion"
 	methodFormatting         = "textDocument/formatting"
@@ -45,6 +46,7 @@ const (
 	methodRename             = "textDocument/rename"
 	methodCodeAction         = "textDocument/codeAction"
 	methodDocumentSymbol     = "textDocument/documentSymbol"
+	methodWorkspaceSymbol    = "workspace/symbol"
 	methodPublishDiagnostics = "textDocument/publishDiagnostics"
 
 	methodWorkspaceConfiguration     = "workspace/configuration"
@@ -214,6 +216,7 @@ func SymbolKindName(kind int) string {
 	if kind < 1 || kind >= len(names) {
 		return "symbol"
 	}
+	// #nosec G602 -- kind is bounds-checked immediately above.
 	return names[kind]
 }
 
@@ -369,6 +372,8 @@ type ServerCapabilities struct {
 	RenameProvider             json.RawMessage  `json:"renameProvider,omitempty"`
 	CodeActionProvider         json.RawMessage  `json:"codeActionProvider,omitempty"`
 	DocumentSymbolProvider     json.RawMessage  `json:"documentSymbolProvider,omitempty"`
+	SignatureHelpProvider      json.RawMessage  `json:"signatureHelpProvider,omitempty"`
+	WorkspaceSymbolProvider    json.RawMessage  `json:"workspaceSymbolProvider,omitempty"`
 }
 
 // TextDocumentSyncKind values from the LSP specification.
@@ -522,6 +527,7 @@ type workspaceClientCapabilities struct {
 type textDocumentClientCapabilities struct {
 	Synchronization    textDocumentSyncClientCapabilities   `json:"synchronization"`
 	Hover              hoverClientCapabilities              `json:"hover"`
+	SignatureHelp      signatureHelpClientCapabilities      `json:"signatureHelp"`
 	Definition         definitionClientCapabilities         `json:"definition"`
 	Completion         completionClientCapabilities         `json:"completion"`
 	Formatting         documentFormattingClientCapabilities `json:"formatting"`
@@ -583,6 +589,14 @@ type definitionClientCapabilities struct {
 	LinkSupport bool `json:"linkSupport,omitempty"`
 }
 
+type signatureHelpClientCapabilities struct {
+	SignatureInformation signatureInformationClientCapabilities `json:"signatureInformation"`
+}
+
+type signatureInformationClientCapabilities struct {
+	DocumentationFormat []string `json:"documentationFormat,omitempty"`
+}
+
 type completionClientCapabilities struct {
 	SnippetSupport      bool     `json:"snippetSupport"`
 	DocumentationFormat []string `json:"documentationFormat,omitempty"`
@@ -609,6 +623,7 @@ func makeInitializeParams(rootPath string) (initializeParams, []WorkspaceFolder)
 			TextDocument: textDocumentClientCapabilities{
 				Synchronization:    textDocumentSyncClientCapabilities{DidSave: true},
 				Hover:              hoverClientCapabilities{ContentFormat: []string{MarkupKindMarkdown, MarkupKindPlainText}},
+				SignatureHelp:      signatureHelpClientCapabilities{SignatureInformation: signatureInformationClientCapabilities{DocumentationFormat: []string{MarkupKindMarkdown, MarkupKindPlainText}}},
 				Definition:         definitionClientCapabilities{},
 				Completion:         completionClientCapabilities{DocumentationFormat: []string{MarkupKindMarkdown}},
 				Formatting:         documentFormattingClientCapabilities{},
@@ -1097,4 +1112,50 @@ func decodeDocumentSymbols(raw json.RawMessage) ([]DocumentSymbol, error) {
 		symbols = append(symbols, symbol)
 	}
 	return symbols, nil
+}
+
+// decodeWorkspaceSymbols converts a workspace/symbol result. Servers may
+// return SymbolInformation or WorkspaceSymbol; both expose the fields needed
+// for navigation.
+func decodeWorkspaceSymbols(raw json.RawMessage) ([]SymbolInformation, error) {
+	if isJSONNull(raw) {
+		return nil, nil
+	}
+	var symbols []SymbolInformation
+	if err := json.Unmarshal(raw, &symbols); err != nil {
+		return nil, fmt.Errorf("lsp: decode workspace symbols: %w", err)
+	}
+	return symbols, nil
+}
+
+// SignatureHelp is the result of textDocument/signatureHelp.
+type SignatureHelp struct {
+	Signatures      []SignatureInformation `json:"signatures"`
+	ActiveSignature int                    `json:"activeSignature,omitempty"`
+	ActiveParameter int                    `json:"activeParameter,omitempty"`
+}
+
+// SignatureInformation is one overload shown in the signature popup.
+type SignatureInformation struct {
+	Label         string                 `json:"label"`
+	Documentation json.RawMessage        `json:"documentation,omitempty"`
+	Parameters    []ParameterInformation `json:"parameters,omitempty"`
+}
+
+// ParameterInformation is one parameter range/label.
+type ParameterInformation struct {
+	Label json.RawMessage `json:"label"`
+}
+
+// ParameterLabelText returns the display label of a parameter. LSP permits
+// either a string or a [start, end] offset pair into the signature label.
+func (p ParameterInformation) LabelText() string {
+	text, _ := extractMarkup(p.Label)
+	return text
+}
+
+// SignatureDocumentation returns the formatted documentation of the signature.
+func (s SignatureInformation) DocumentationText() string {
+	text, _ := extractMarkup(s.Documentation)
+	return text
 }

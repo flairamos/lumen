@@ -170,9 +170,22 @@ func ShellCommandLine(shell, line string) string {
 	// Quote the program name so an install path with spaces still resolves.
 	b.WriteString(quoteWindowsArg(shell))
 	name := strings.TrimSuffix(strings.ToLower(filepath.Base(shell)), ".exe")
-	if name != "cmd" {
-		b.WriteString(" /c ")
-		b.WriteString(line)
+	switch {
+	case strings.Contains(name, "bash"):
+		// Git Bash uses -c for a command. The payload still needs the Windows
+		// argument quoting: Git for Windows receives a normal Windows command
+		// line and parses the quoted argument itself.
+		b.WriteString(" -c ")
+		b.WriteString(quoteWindowsArg(line))
+		return b.String()
+	case name == "powershell", name == "pwsh":
+		b.WriteString(" -NoProfile -Command ")
+		b.WriteString(quoteWindowsArg(line))
+		return b.String()
+	case name != "cmd":
+		// Other shells (a POSIX sh, a custom wrapper) commonly accept -c.
+		b.WriteString(" -c ")
+		b.WriteString(quoteWindowsArg(line))
 		return b.String()
 	}
 	b.WriteString(" /d /s /c ")

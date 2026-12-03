@@ -19,7 +19,7 @@ if ([string]::IsNullOrWhiteSpace($Out)) {
 # so a build can never silently ship the default Go/blank icon.
 $sysoAmd64 = Join-Path $root "rsrc_windows_amd64.syso"
 $sysoArm64 = Join-Path $root "rsrc_windows_arm64.syso"
-$icon = Join-Path $root "assets\icon.ico"
+$icon = Join-Path $root "internal\app\assets\icon.ico"
 $winres = $null
 $cmd = Get-Command go-winres -ErrorAction SilentlyContinue
 if ($cmd) {
@@ -48,7 +48,7 @@ if ($needResources) {
         throw "Icon resources are missing/stale and go-winres is not installed. Run: go install github.com/tc-hib/go-winres@latest"
     }
     Write-Host "==> regenerating icon resources with go-winres"
-    & $winres simply --arch amd64,arm64 --manifest none --icon assets/icon.ico `
+    & $winres simply --arch amd64,arm64 --manifest none --icon internal/app/assets/icon.ico `
         --product-name Lumen --product-version 1.1.0 --file-version 1.1.0 `
         --file-description "Lumen - Go IDE" --copyright "Copyright 2026 Lumen"
     if ($LASTEXITCODE -ne 0) {
@@ -77,5 +77,5 @@ if (Test-Path $ie4uinit) {
     try { & $ie4uinit -show | Out-Null } catch { }
 }
 Write-Host "==> ok: $Out"
-Write-Host "    icon: assets/icon.ico embedded via rsrc_windows_*.syso"
+Write-Host "    icon: internal/app/assets/icon.ico embedded via rsrc_windows_*.syso"
 Write-Host "    if Explorer still shows the old icon, restart Explorer or unpin/re-pin the taskbar shortcut."

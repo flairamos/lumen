@@ -9,3 +9,11 @@ settings.json
 .shots/
 .scratch/
 *.log
+
+# IDE / local metadata
+.idea/
+.qoder/
+
+# local release artefacts
+dist/
+release/

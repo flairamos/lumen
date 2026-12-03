@@ -66,6 +66,7 @@ type Session struct {
 	in   windows.Handle // parent write end of the child stdin pipe
 	out  windows.Handle // parent read end of the child stdout pipe
 	proc windows.Handle // process handle, closed by the reaper
+	job  windows.Handle // kill-on-close job for the process tree (0 when unavailable)
 
 	mu     sync.Mutex // guards hpc, in, out, proc and closed
 	closed bool
@@ -75,6 +76,7 @@ type Session struct {
 
 	consoleOnce sync.Once     // guards shutdownConsole
 	closeOnce   sync.Once     // guards Close
+	jobOnce     sync.Once     // guards job teardown
 	waitDone    chan struct{} // closed once the child has been reaped
 	waitErr     error         // valid after waitDone is closed
 }
@@ -245,6 +247,7 @@ func Start(cfg Config) (*Session, error) {
 		in:       inWrite,
 		out:      outRead,
 		proc:     pi.Process,
+		job:      newKillJob(pi.Process),
 		waitDone: make(chan struct{}),
 	}
 	started = true
@@ -302,6 +305,7 @@ func (s *Session) reap() {
 	}
 	s.mu.Unlock()
 
+	s.closeJob()
 	s.waitErr = waitErr
 	close(s.waitDone)
 }
@@ -448,6 +452,43 @@ func (s *Session) Wait() error {
 // by tearing down the pseudo console and by CancelIoEx, so it returns instead
 // of keeping the output handle alive. Callers should normally drain the output
 // (until io.EOF) before calling Close so that buffered output is not lost.
+// newKillJob creates a job object with kill-on-close and assigns proc to it.
+// A process can create descendants outside the job only if it explicitly
+// breaks away; normal shells inherit the job. Returning 0 keeps ConPTY usable
+// on systems where job assignment is blocked.
+func newKillJob(proc windows.Handle) windows.Handle {
+	if proc == 0 {
+		return 0
+	}
+	job, err := windows.CreateJobObject(nil, nil)
+	if err != nil {
+		return 0
+	}
+	var info windows.JOBOBJECT_EXTENDED_LIMIT_INFORMATION
+	info.BasicLimitInformation.LimitFlags = windows.JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE
+	if _, err := windows.SetInformationJobObject(job, uint32(windows.JobObjectExtendedLimitInformation),
+		uintptr(unsafe.Pointer(&info)), uint32(unsafe.Sizeof(info))); err != nil {
+		_ = windows.CloseHandle(job)
+		return 0
+	}
+	if err := windows.AssignProcessToJobObject(job, proc); err != nil {
+		_ = windows.CloseHandle(job)
+		return 0
+	}
+	return job
+}
+
+// closeJob closes the kill-on-close job exactly once. Windows then terminates
+// every process still assigned to it.
+func (s *Session) closeJob() {
+	s.jobOnce.Do(func() {
+		if s.job != 0 {
+			_ = windows.CloseHandle(s.job)
+			s.job = 0
+		}
+	})
+}
+
 func (s *Session) Close() error {
 	s.closeOnce.Do(func() {
 		s.mu.Lock()
@@ -464,6 +505,9 @@ func (s *Session) Close() error {
 			_ = windows.TerminateProcess(proc, 1)
 		}
 		s.mu.Unlock()
+		// Closing the job terminates the shell and every descendant it spawned,
+		// so `go run server` cannot outlive its terminal tab.
+		s.closeJob()
 
 		s.shutdownConsole()
 

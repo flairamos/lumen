@@ -72,8 +72,8 @@ func NewPieceTable(text []byte) *PieceTable {
 		originalBuf: newTextBuffer(),
 		modifyBuf:   newTextBuffer(),
 		pieces:      newPieceList(),
-		undoStack:   &pieceRangeStack{},
-		redoStack:   &pieceRangeStack{},
+		undoStack:   newPieceRangeStack(undoStackCap),
+		redoStack:   newPieceRangeStack(undoStackCap),
 	}
 	pt.init(text)
 

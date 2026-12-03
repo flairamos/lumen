@@ -1,6 +1,7 @@
 package searchfiles
 
 import (
+	"context"
 	"fmt"
 	"io/fs"
 	"os"
@@ -106,7 +107,7 @@ func TestBuiltinGitignoreSemantics(t *testing.T) {
 	writeTestFile(t, root, "normal.txt", "needle\n")
 	writeTestFile(t, root, ".git/config", "needle\n") // always skipped
 
-	res, err := searchBuiltin(root, "needle", Options{})
+	res, err := searchBuiltin(context.Background(), root, "needle", Options{})
 	if err != nil {
 		t.Fatalf("searchBuiltin: %v", err)
 	}
@@ -135,7 +136,7 @@ func TestNestedGitignorePrecedence(t *testing.T) {
 	writeTestFile(t, root, "sub/keep.txt", "needle\n")  // un-ignored by sub .gitignore
 	writeTestFile(t, root, "sub/deep/keep.txt", "needle\n")
 
-	res, err := searchBuiltin(root, "needle", Options{})
+	res, err := searchBuiltin(context.Background(), root, "needle", Options{})
 	if err != nil {
 		t.Fatalf("searchBuiltin: %v", err)
 	}
@@ -152,7 +153,7 @@ func TestEscapedGitignorePatterns(t *testing.T) {
 	writeTestFile(t, root, "!bang", "needle\n") // '!' escaped, not a negation
 	writeTestFile(t, root, "normal.txt", "needle\n")
 
-	res, err := searchBuiltin(root, "needle", Options{})
+	res, err := searchBuiltin(context.Background(), root, "needle", Options{})
 	if err != nil {
 		t.Fatalf("searchBuiltin: %v", err)
 	}
@@ -165,7 +166,7 @@ func TestBuiltinLiteralAndCase(t *testing.T) {
 	writeTestFile(t, root, "two.txt", "中文 needle\n")
 	writeTestFile(t, root, "multi.txt", "foo foo foo\n")
 
-	res, err := searchBuiltin(root, "needle", Options{})
+	res, err := searchBuiltin(context.Background(), root, "needle", Options{})
 	if err != nil {
 		t.Fatalf("searchBuiltin: %v", err)
 	}
@@ -183,7 +184,7 @@ func TestBuiltinLiteralAndCase(t *testing.T) {
 		}
 	}
 
-	res, err = searchBuiltin(root, "Needle", Options{CaseSensitive: true})
+	res, err = searchBuiltin(context.Background(), root, "Needle", Options{CaseSensitive: true})
 	if err != nil {
 		t.Fatalf("searchBuiltin: %v", err)
 	}
@@ -191,7 +192,7 @@ func TestBuiltinLiteralAndCase(t *testing.T) {
 		t.Fatalf("case-sensitive hits = %+v", res.Hits)
 	}
 
-	res, err = searchBuiltin(root, "foo", Options{})
+	res, err = searchBuiltin(context.Background(), root, "foo", Options{})
 	if err != nil {
 		t.Fatalf("searchBuiltin: %v", err)
 	}
@@ -210,7 +211,7 @@ func TestBuiltinRegex(t *testing.T) {
 	root := t.TempDir()
 	writeTestFile(t, root, "r.txt", "foo1\nFOO2\nbar\n")
 
-	res, err := searchBuiltin(root, `foo\d`, Options{Regex: true})
+	res, err := searchBuiltin(context.Background(), root, `foo\d`, Options{Regex: true})
 	if err != nil {
 		t.Fatalf("searchBuiltin: %v", err)
 	}
@@ -218,7 +219,7 @@ func TestBuiltinRegex(t *testing.T) {
 		t.Fatalf("regex hits = %+v", res.Hits)
 	}
 
-	res, err = searchBuiltin(root, `foo\d`, Options{Regex: true, CaseSensitive: true})
+	res, err = searchBuiltin(context.Background(), root, `foo\d`, Options{Regex: true, CaseSensitive: true})
 	if err != nil {
 		t.Fatalf("searchBuiltin: %v", err)
 	}
@@ -226,7 +227,7 @@ func TestBuiltinRegex(t *testing.T) {
 		t.Fatalf("case-sensitive regex hits = %+v", res.Hits)
 	}
 
-	if _, err := searchBuiltin(root, `(`, Options{Regex: true}); err == nil {
+	if _, err := searchBuiltin(context.Background(), root, `(`, Options{Regex: true}); err == nil {
 		t.Fatal("expected an error for an invalid regular expression")
 	}
 }
@@ -237,7 +238,7 @@ func TestBuiltinMaxHitsTruncation(t *testing.T) {
 		writeTestFile(t, root, name, "needle\n")
 	}
 
-	res, err := searchBuiltin(root, "needle", Options{MaxHits: 2})
+	res, err := searchBuiltin(context.Background(), root, "needle", Options{MaxHits: 2})
 	if err != nil {
 		t.Fatalf("searchBuiltin: %v", err)
 	}
@@ -245,7 +246,7 @@ func TestBuiltinMaxHitsTruncation(t *testing.T) {
 		t.Fatalf("MaxHits=2: len=%d truncated=%v, want 2/true", len(res.Hits), res.Truncated)
 	}
 
-	res, err = searchBuiltin(root, "needle", Options{MaxHits: 3})
+	res, err = searchBuiltin(context.Background(), root, "needle", Options{MaxHits: 3})
 	if err != nil {
 		t.Fatalf("searchBuiltin: %v", err)
 	}
@@ -253,7 +254,7 @@ func TestBuiltinMaxHitsTruncation(t *testing.T) {
 		t.Fatalf("MaxHits=3: len=%d truncated=%v, want 3/false", len(res.Hits), res.Truncated)
 	}
 
-	res, err = searchBuiltin(root, "needle", Options{})
+	res, err = searchBuiltin(context.Background(), root, "needle", Options{})
 	if err != nil {
 		t.Fatalf("searchBuiltin: %v", err)
 	}
@@ -269,7 +270,7 @@ func TestBuiltinMaxFilesTruncation(t *testing.T) {
 	}
 	writeTestFile(t, root, "e.txt", "needle\n")
 
-	res, err := searchBuiltin(root, "needle", Options{MaxFiles: 2})
+	res, err := searchBuiltin(context.Background(), root, "needle", Options{MaxFiles: 2})
 	if err != nil {
 		t.Fatalf("searchBuiltin: %v", err)
 	}
@@ -277,7 +278,7 @@ func TestBuiltinMaxFilesTruncation(t *testing.T) {
 		t.Fatalf("MaxFiles=2: len=%d truncated=%v, want 0/true", len(res.Hits), res.Truncated)
 	}
 
-	res, err = searchBuiltin(root, "needle", Options{MaxFiles: 10})
+	res, err = searchBuiltin(context.Background(), root, "needle", Options{MaxFiles: 10})
 	if err != nil {
 		t.Fatalf("searchBuiltin: %v", err)
 	}
@@ -293,7 +294,7 @@ func TestBuiltinSkipsBinaryAndHugeFiles(t *testing.T) {
 	writeTestFile(t, root, "big.txt", "needle\n"+strings.Repeat("x", maxFileBytes))
 	writeTestFile(t, root, "normal.txt", "needle\n")
 
-	res, err := searchBuiltin(root, "needle", Options{})
+	res, err := searchBuiltin(context.Background(), root, "needle", Options{})
 	if err != nil {
 		t.Fatalf("searchBuiltin: %v", err)
 	}
@@ -304,7 +305,7 @@ func TestHitLineEndings(t *testing.T) {
 	root := t.TempDir()
 	writeTestFile(t, root, "crlf.txt", "aaa needle\r\nsecond needle\n")
 
-	res, err := searchBuiltin(root, "needle", Options{})
+	res, err := searchBuiltin(context.Background(), root, "needle", Options{})
 	if err != nil {
 		t.Fatalf("searchBuiltin: %v", err)
 	}
@@ -349,7 +350,7 @@ func TestCaseInsensitivePathOrder(t *testing.T) {
 	writeTestFile(t, root, "a.txt", "needle\n")
 	writeTestFile(t, root, "B.txt", "needle\n")
 
-	res, err := searchBuiltin(root, "needle", Options{})
+	res, err := searchBuiltin(context.Background(), root, "needle", Options{})
 	if err != nil {
 		t.Fatalf("searchBuiltin: %v", err)
 	}
@@ -530,10 +531,49 @@ func TestScanFileRespectsLimits(t *testing.T) {
 		t.Fatalf("newMatcher: %v", err)
 	}
 	c := newCollector(Options{MaxHits: 1})
-	if err := walkTree(c, m, root, "", nil); err != errStop {
+	if err := walkTree(context.Background(), c, m, root, "", nil); err != errStop {
 		t.Fatalf("walkTree error = %v, want errStop", err)
 	}
 	if len(c.hits) != 1 || !c.truncated {
 		t.Fatalf("collector = %+v", c)
+	}
+}
+
+func TestSearchContextCancelled(t *testing.T) {
+	root := t.TempDir()
+	if err := os.WriteFile(filepath.Join(root, "a.txt"), []byte("needle\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	if _, err := SearchContext(ctx, root, "needle", Options{}); err == nil {
+		t.Fatal("cancelled search returned nil error")
+	}
+}
+
+func TestSearchInvalidRegexReturnsError(t *testing.T) {
+	root := t.TempDir()
+	if err := os.WriteFile(filepath.Join(root, "a.txt"), []byte("needle\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := SearchWith(root, "(", "", Options{Regex: true}); err == nil {
+		t.Fatal("invalid regex returned no error")
+	}
+}
+
+func TestSearchTruncatedIsNotAnError(t *testing.T) {
+	root := t.TempDir()
+	for i := 0; i < 12; i++ {
+		name := filepath.Join(root, fmt.Sprintf("f%02d.txt", i))
+		if err := os.WriteFile(name, []byte("needle\nneedle\n"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	res, err := SearchWith(root, "needle", "", Options{MaxHits: 1})
+	if err != nil {
+		t.Fatalf("truncated search returned error: %v", err)
+	}
+	if !res.Truncated || len(res.Hits) > 1 {
+		t.Fatalf("truncated=%v hits=%d", res.Truncated, len(res.Hits))
 	}
 }

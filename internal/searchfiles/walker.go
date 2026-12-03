@@ -1,6 +1,7 @@
 package searchfiles
 
 import (
+	"context"
 	"errors"
 	"io/fs"
 	"os"
@@ -10,13 +11,13 @@ import (
 
 // searchBuiltin is the fallback engine: it walks the tree itself, honouring
 // the .gitignore file found in each directory.
-func searchBuiltin(absRoot, query string, opts Options) (Result, error) {
+func searchBuiltin(ctx context.Context, absRoot, query string, opts Options) (Result, error) {
 	m, err := newMatcher(query, opts)
 	if err != nil {
 		return Result{}, err
 	}
 	c := newCollector(opts)
-	if err := walkTree(c, m, absRoot, "", nil); err != nil && !errors.Is(err, errStop) {
+	if err := walkTree(ctx, c, m, absRoot, "", nil); err != nil && !errors.Is(err, errStop) {
 		return Result{}, err
 	}
 	return c.result(engineBuiltin), nil
@@ -24,7 +25,10 @@ func searchBuiltin(absRoot, query string, opts Options) (Result, error) {
 
 // walkTree recursively visits absDir, carrying the ignore rules inherited from
 // its ancestors. relDir is slash-separated and relative to the search root.
-func walkTree(c *collector, m *matcher, absDir, relDir string, rules []ignoreRule) error {
+func walkTree(ctx context.Context, c *collector, m *matcher, absDir, relDir string, rules []ignoreRule) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
 	entries, err := os.ReadDir(absDir)
 	if err != nil {
 		// Unreadable directory: skip it rather than failing the whole search.
@@ -37,6 +41,9 @@ func walkTree(c *collector, m *matcher, absDir, relDir string, rules []ignoreRul
 		rules = merged
 	}
 	for _, entry := range entries {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
 		name := entry.Name()
 		if name == ".git" {
 			// Never search git's own database.
@@ -53,7 +60,7 @@ func walkTree(c *collector, m *matcher, absDir, relDir string, rules []ignoreRul
 		}
 		absPath := filepath.Join(absDir, name)
 		if isDir {
-			if err := walkTree(c, m, absPath, relPath, rules); err != nil {
+			if err := walkTree(ctx, c, m, absPath, relPath, rules); err != nil {
 				return err
 			}
 			continue

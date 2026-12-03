@@ -56,7 +56,7 @@ def main():
     rrect(d, 0.504, 0.632, 0.015, 0.042, 0.005, white)
 
     master = img.resize((M, M), Image.LANCZOS)
-    assets = Path(__file__).resolve().parent.parent / "assets"
+    assets = Path(__file__).resolve().parent.parent / "internal" / "app" / "assets"
     master.save(assets / "icon.png")
 
 

@@ -2,6 +2,7 @@ package searchfiles
 
 import (
 	"bytes"
+	"context"
 	"io"
 	"os/exec"
 	"path/filepath"
@@ -11,16 +12,19 @@ import (
 // searchGit enumerates candidate files with git ls-files and scans them. used
 // reports whether absRoot is inside a git work tree; when it is false the
 // caller falls back to the built-in walker.
-func searchGit(absRoot, gitPath, query string, opts Options) (Result, bool, error) {
+func searchGit(ctx context.Context, absRoot, gitPath, query string, opts Options) (Result, bool, error) {
 	m, err := newMatcher(query, opts)
 	if err != nil {
 		return Result{}, false, err
 	}
-	cmd := exec.Command(gitPath, "-C", absRoot,
+	cmd := exec.CommandContext(ctx, gitPath, "-C", absRoot,
 		"ls-files", "-z", "--cached", "--others", "--exclude-standard")
 	cmd.Stderr = io.Discard
 	out, err := cmd.Output()
 	if err != nil {
+		if ctx.Err() != nil {
+			return Result{}, true, ctx.Err()
+		}
 		// Not a git work tree (or git refused for another reason): fall back.
 		return Result{}, false, nil
 	}
@@ -32,6 +36,9 @@ func searchGit(absRoot, gitPath, query string, opts Options) (Result, bool, erro
 		c.truncated = true
 	}
 	for _, relPath := range paths {
+		if err := ctx.Err(); err != nil {
+			return Result{}, true, err
+		}
 		if err := scanFile(c, m, filepath.Join(absRoot, relPath), relPath); err != nil {
 			break
 		}

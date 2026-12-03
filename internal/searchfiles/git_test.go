@@ -1,6 +1,7 @@
 package searchfiles
 
 import (
+	"context"
 	"os/exec"
 	"path/filepath"
 	"reflect"
@@ -34,7 +35,7 @@ func TestGitEngine(t *testing.T) {
 	writeTestFile(t, root, "ignored.log", "needle\n")
 	runGit(t, gitPath, root, "add", "tracked.txt", ".gitignore")
 
-	res, used, err := searchGit(root, gitPath, "needle", Options{})
+	res, used, err := searchGit(context.Background(), root, gitPath, "needle", Options{})
 	if err != nil {
 		t.Fatalf("searchGit: %v", err)
 	}
@@ -58,7 +59,7 @@ func TestGitEngineSubdirectoryRoot(t *testing.T) {
 	runGit(t, gitPath, root, "add", "sub/tracked.txt", "sub/.gitignore")
 
 	sub := filepath.Join(root, "sub")
-	res, used, err := searchGit(sub, gitPath, "needle", Options{})
+	res, used, err := searchGit(context.Background(), sub, gitPath, "needle", Options{})
 	if err != nil {
 		t.Fatalf("searchGit: %v", err)
 	}
@@ -79,7 +80,7 @@ func TestGitEngineMaxFilesTruncation(t *testing.T) {
 	writeTestFile(t, root, "e.txt", "needle\n")
 	runGit(t, gitPath, root, "add", "a.txt", "b.txt", "c.txt", "d.txt", "e.txt")
 
-	res, used, err := searchGit(root, gitPath, "needle", Options{MaxFiles: 2})
+	res, used, err := searchGit(context.Background(), root, gitPath, "needle", Options{MaxFiles: 2})
 	if err != nil {
 		t.Fatalf("searchGit: %v", err)
 	}
@@ -90,7 +91,7 @@ func TestGitEngineMaxFilesTruncation(t *testing.T) {
 		t.Fatalf("MaxFiles=2: len=%d truncated=%v, want 0/true", len(res.Hits), res.Truncated)
 	}
 
-	res, used, err = searchGit(root, gitPath, "needle", Options{MaxFiles: 10})
+	res, used, err = searchGit(context.Background(), root, gitPath, "needle", Options{MaxFiles: 10})
 	if err != nil || !used {
 		t.Fatalf("searchGit: used=%v err=%v", used, err)
 	}
@@ -104,7 +105,7 @@ func TestGitEngineOutsideRepository(t *testing.T) {
 	gitPath := requireGit(t)
 	root := t.TempDir()
 	writeTestFile(t, root, "a.txt", "needle\n")
-	res, used, err := searchGit(root, gitPath, "needle", Options{})
+	res, used, err := searchGit(context.Background(), root, gitPath, "needle", Options{})
 	if err != nil {
 		t.Fatalf("searchGit: %v", err)
 	}

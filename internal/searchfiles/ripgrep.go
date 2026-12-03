@@ -7,6 +7,7 @@ import (
 	"encoding/base64"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"io"
 	"os/exec"
 	"path/filepath"
@@ -56,7 +57,7 @@ type rgSubmatch struct {
 // searchRipgrep runs ripgrep over absRoot. used reports whether ripgrep could
 // be started at all; when it is false the caller falls back to the next
 // engine.
-func searchRipgrep(absRoot, rgPath, query string, opts Options) (Result, bool, error) {
+func searchRipgrep(ctx context.Context, absRoot, rgPath, query string, opts Options) (Result, bool, error) {
 	args := []string{
 		"--json", "--no-messages", "--no-require-git",
 		"-n", "--column", "--color", "never",
@@ -69,10 +70,11 @@ func searchRipgrep(absRoot, rgPath, query string, opts Options) (Result, bool, e
 	}
 	args = append(args, "--", query, absRoot)
 
-	ctx, cancel := context.WithCancel(context.Background())
+	ctx, cancel := context.WithCancel(ctx)
 	defer cancel()
 	cmd := exec.CommandContext(ctx, rgPath, args...)
-	cmd.Stderr = io.Discard
+	var stderr bytes.Buffer
+	cmd.Stderr = &stderr
 	stdout, err := cmd.StdoutPipe()
 	if err != nil {
 		return Result{}, false, nil
@@ -83,11 +85,31 @@ func searchRipgrep(absRoot, rgPath, query string, opts Options) (Result, bool, e
 
 	c := newCollector(opts)
 	parseErr := parseRipgrepOutput(stdout, absRoot, c)
+	limitStop := false
+	if parseErr != nil && !errors.Is(parseErr, errStop) {
+		// Stop a child that is still producing output after a protocol error.
+		cancel()
+		_ = cmd.Wait()
+		return Result{}, true, fmt.Errorf("ripgrep: %w", parseErr)
+	}
 	if parseErr != nil {
 		// Stop a child that is still producing output after we hit a limit.
+		// Its expected non-zero exit must not turn a successful truncated
+		// result into an error.
+		limitStop = true
 		cancel()
 	}
-	_ = cmd.Wait()
+	waitErr := cmd.Wait()
+	if waitErr != nil && !limitStop {
+		if ctx.Err() != nil {
+			return Result{}, true, ctx.Err()
+		}
+		msg := strings.TrimSpace(stderr.String())
+		if msg != "" {
+			return Result{}, true, fmt.Errorf("ripgrep: %s", msg)
+		}
+		return Result{}, true, fmt.Errorf("ripgrep: %w", waitErr)
+	}
 	return c.result(engineRipgrep), true, nil
 }
 

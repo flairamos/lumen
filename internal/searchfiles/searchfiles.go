@@ -15,6 +15,7 @@
 package searchfiles
 
 import (
+	"context"
 	"errors"
 	"fmt"
 	"io"
@@ -111,12 +112,24 @@ func Search(root, query string, opts Options) (Result, error) {
 	return SearchWith(root, query, "", opts)
 }
 
+// SearchContext is SearchWith with cancellation. Callers that can retype the
+// query while a scan is running should use this so the old git/ripgrep child is
+// terminated instead of blocking every later search.
+func SearchContext(ctx context.Context, root, query string, opts Options) (Result, error) {
+	return SearchWithContext(ctx, root, query, "", opts)
+}
+
 // SearchWith is like Search but lets the caller pin a ripgrep executable.
 //
 // When ripgrepPath is empty, rg is discovered with exec.LookPath("rg"). When
 // the provided path cannot be resolved (or the process cannot be started),
 // the next engine in the priority order is used instead.
 func SearchWith(root, query, ripgrepPath string, opts Options) (Result, error) {
+	return SearchWithContext(context.Background(), root, query, ripgrepPath, opts)
+}
+
+// SearchWithContext is SearchWith with an explicit cancellation context.
+func SearchWithContext(ctx context.Context, root, query, ripgrepPath string, opts Options) (Result, error) {
 	info, err := os.Stat(root)
 	if err != nil {
 		return Result{}, fmt.Errorf("searchfiles: search root %q: %w", root, err)
@@ -137,7 +150,7 @@ func SearchWith(root, query, ripgrepPath string, opts Options) (Result, error) {
 	}
 
 	if rgPath, ok := resolveRipgrep(ripgrepPath); ok {
-		res, used, err := searchRipgrep(absRoot, rgPath, query, opts)
+		res, used, err := searchRipgrep(ctx, absRoot, rgPath, query, opts)
 		if err != nil {
 			return Result{}, err
 		}
@@ -147,7 +160,7 @@ func SearchWith(root, query, ripgrepPath string, opts Options) (Result, error) {
 	}
 
 	if gitPath, err := exec.LookPath("git"); err == nil {
-		res, used, err := searchGit(absRoot, gitPath, query, opts)
+		res, used, err := searchGit(ctx, absRoot, gitPath, query, opts)
 		if err != nil {
 			return Result{}, err
 		}
@@ -156,7 +169,7 @@ func SearchWith(root, query, ripgrepPath string, opts Options) (Result, error) {
 		}
 	}
 
-	res, err := searchBuiltin(absRoot, query, opts)
+	res, err := searchBuiltin(ctx, absRoot, query, opts)
 	if err != nil {
 		return Result{}, err
 	}

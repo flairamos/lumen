@@ -48,14 +48,23 @@ if (-not $SkipLive) {
     go test ./internal/conpty -count=1
     if ($LASTEXITCODE -ne 0) { $failed += "conpty live" }
     $env:LUMEN_DEBUG_LIVE = "1"
-    go test . -run TestDebugControllerLiveSession -count=1
+    go test ./internal/app -run TestDebugControllerLiveSession -count=1
     if ($LASTEXITCODE -ne 0) { $failed += "delve live" }
     Remove-Item Env:\LUMEN_LIVE, Env:\LUMEN_DEBUG_LIVE -ErrorAction SilentlyContinue
 }
 
 $staticcheck = Resolve-Tool "staticcheck"
 if ($staticcheck) {
-    Write-Host "==> staticcheck"
+    Write-Host "==> gvcode fork tests"
+Push-Location (Join-Path $root "third_party\gvcode")
+try {
+    go test ./... -count=1
+    if ($LASTEXITCODE -ne 0) { $failed += "gvcode tests" }
+} finally {
+    Pop-Location
+}
+
+Write-Host "==> staticcheck"
     & $staticcheck ./...
     if ($LASTEXITCODE -ne 0) { $failed += "staticcheck" }
 } else {

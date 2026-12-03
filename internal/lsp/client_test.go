@@ -935,6 +935,100 @@ func TestServerRequestHandling(t *testing.T) {
 	}
 }
 
+// TestServerRequestDispatchBoundsGoroutines exercises the bounded dispatch
+// helper directly: the first maxConcurrentServerRequests requests run on new
+// goroutines, and once every slot is taken the next request runs synchronously
+// on the caller instead of starting yet another goroutine.
+func TestServerRequestDispatchBoundsGoroutines(t *testing.T) {
+	client := &Client{serverRequestSlots: make(chan struct{}, maxConcurrentServerRequests)}
+	if got := cap(client.serverRequestSlots); got != 8 {
+		t.Fatalf("server request semaphore capacity = %d, want 8", got)
+	}
+
+	var releaseOnce sync.Once
+	release := make(chan struct{})
+	unblock := func() { releaseOnce.Do(func() { close(release) }) }
+	// Fail safe: never hang the test if the synchronous fallback is broken.
+	watchdog := time.AfterFunc(10*time.Second, unblock)
+	defer watchdog.Stop()
+	defer unblock()
+
+	var running sync.WaitGroup
+	running.Add(maxConcurrentServerRequests)
+	for i := 0; i < maxConcurrentServerRequests; i++ {
+		client.runServerRequest(func() {
+			defer running.Done()
+			<-release
+		})
+	}
+
+	// Dispatch acquired every slot synchronously; the handlers stay blocked.
+	if got := len(client.serverRequestSlots); got != maxConcurrentServerRequests {
+		t.Fatalf("in-flight server request handlers = %d, want %d", got, maxConcurrentServerRequests)
+	}
+
+	// A further request must be handled on the calling goroutine.
+	syncHandled := make(chan struct{})
+	client.runServerRequest(func() { close(syncHandled) })
+	select {
+	case <-syncHandled:
+	default:
+		t.Fatal("request beyond the concurrency limit was not handled synchronously")
+	}
+	if got := len(client.serverRequestSlots); got != maxConcurrentServerRequests {
+		t.Fatalf("synchronous request changed in-flight handlers to %d, want %d", got, maxConcurrentServerRequests)
+	}
+
+	// Slots are released once the asynchronous handlers finish.
+	unblock()
+	running.Wait()
+	deadline := time.Now().Add(5 * time.Second)
+	for len(client.serverRequestSlots) != 0 {
+		if time.Now().After(deadline) {
+			t.Fatalf("server request slots were not released: %d still held", len(client.serverRequestSlots))
+		}
+		time.Sleep(time.Millisecond)
+	}
+}
+
+// TestServerRequestBurstAnswered checks that a burst of server-initiated
+// requests, larger than the concurrency limit, is answered without deadlock or
+// lost replies and that every semaphore slot is released afterwards.
+func TestServerRequestBurstAnswered(t *testing.T) {
+	client, server := newPipePair(t)
+
+	const total = maxConcurrentServerRequests + 4
+	for i := 1; i <= total; i++ {
+		server.sendRequest(i, "window/workDoneProgress/create", map[string]any{"token": strconv.Itoa(i)})
+	}
+
+	seen := make(map[int]bool, total)
+	for i := 0; i < total; i++ {
+		response := server.waitResponse(t)
+		var id int
+		if err := json.Unmarshal(response.id, &id); err != nil {
+			t.Fatalf("decode response id %s: %v", response.id, err)
+		}
+		if seen[id] {
+			t.Errorf("duplicate response id %d", id)
+		}
+		seen[id] = true
+	}
+	for i := 1; i <= total; i++ {
+		if !seen[i] {
+			t.Errorf("missing response for request id %d", i)
+		}
+	}
+
+	deadline := time.Now().Add(5 * time.Second)
+	for len(client.serverRequestSlots) != 0 {
+		if time.Now().After(deadline) {
+			t.Fatalf("server request semaphore was not drained: %d slots held", len(client.serverRequestSlots))
+		}
+		time.Sleep(time.Millisecond)
+	}
+}
+
 // TestHelperProcess is not a normal test: when the test binary is re-executed
 // with the helper marker argument it acts as a tiny language server on
 // stdin/stdout. It lets TestStartLanguageServerProcess exercise Start end to
@@ -1292,5 +1386,16 @@ func TestDidChangeDropsDiagnosticsSnapshot(t *testing.T) {
 	}
 	if version, ok := client.DocumentVersion(uri); !ok || version != 3 {
 		t.Fatalf("DocumentVersion = (%d, %v), want (3, true)", version, ok)
+	}
+}
+
+func TestDecodeWorkspaceSymbols(t *testing.T) {
+	raw := []byte(`[{"name":"Serve","kind":12,"containerName":"server","location":{"uri":"file:///D:/repo/main.go","range":{"start":{"line":4,"character":0},"end":{"line":4,"character":5}}}}]`)
+	syms, err := decodeWorkspaceSymbols(raw)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(syms) != 1 || syms[0].Name != "Serve" || syms[0].Location.Range.Start.Line != 4 {
+		t.Fatalf("symbols = %+v", syms)
 	}
 }

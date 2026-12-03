@@ -854,3 +854,37 @@ func TestDialError(t *testing.T) {
 		t.Fatalf("Dial(%q) succeeded after the listener was closed", addr)
 	}
 }
+
+func TestSetBreakpointsWithConditions(t *testing.T) {
+	const file = `C:\repo\main.go`
+	c, srv := dialFake(t, func(s *fakeServer, req *recordedRequest) {
+		s.respond(req, map[string]any{"breakpoints": []map[string]any{
+			{"id": 1, "verified": true, "line": 10},
+			{"id": 2, "verified": true, "line": 20},
+		}})
+	})
+	if _, err := c.SetBreakpointsWithConditions(testContext(t), file, []BreakpointSpec{
+		{Line: 10, Condition: "i == 3"},
+		{Line: 20},
+	}); err != nil {
+		t.Fatalf("SetBreakpointsWithConditions: %v", err)
+	}
+	var args struct {
+		Breakpoints []struct {
+			Line      int    `json:"line"`
+			Condition string `json:"condition"`
+		} `json:"breakpoints"`
+	}
+	if err := json.Unmarshal(srv.request(t, 0).arguments, &args); err != nil {
+		t.Fatal(err)
+	}
+	if len(args.Breakpoints) != 2 {
+		t.Fatalf("breakpoints = %+v", args.Breakpoints)
+	}
+	if args.Breakpoints[0].Line != 10 || args.Breakpoints[0].Condition != "i == 3" {
+		t.Fatalf("first breakpoint = %+v", args.Breakpoints[0])
+	}
+	if args.Breakpoints[1].Line != 20 || args.Breakpoints[1].Condition != "" {
+		t.Fatalf("second breakpoint = %+v", args.Breakpoints[1])
+	}
+}
