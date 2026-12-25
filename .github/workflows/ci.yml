@@ -53,7 +53,8 @@ jobs:
           sudo apt-get install -y --no-install-recommends \
             libwayland-dev libxkbcommon-dev libxkbcommon-x11-dev \
             libx11-dev libx11-xcb-dev libxcursor-dev libxfixes-dev \
-            libegl1-mesa-dev libgles2-mesa-dev libxrandr-dev libxinerama-dev
+            libegl1-mesa-dev libgles2-mesa-dev libxrandr-dev libxinerama-dev \
+            libvulkan-dev
 
       - name: Vet
         run: go vet ./...
