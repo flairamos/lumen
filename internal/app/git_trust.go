@@ -38,9 +38,24 @@ func (a *App) trustGitRepo(repo string) {
 }
 
 // trustKey normalises a repository path for comparison: Windows paths differ
-// only by case, and a trailing separator must not create a second entry.
+// only by case and may use either a short 8.3 temp path or git's canonical
+// long path, and a trailing separator must not create a second entry. Resolve
+// symlinks and the filesystem's canonical spelling when the path exists; this
+// is what makes a workspace opened through a short path match the long path
+// reported by `git rev-parse --show-toplevel` (and therefore keeps repository
+// trust working on Windows CI runners and similar temp directories).
 func trustKey(path string) string {
-	return strings.ToLower(filepath.Clean(path))
+	if path == "" {
+		return ""
+	}
+	clean := filepath.Clean(path)
+	if abs, err := filepath.Abs(clean); err == nil {
+		clean = abs
+	}
+	if resolved, err := filepath.EvalSymlinks(clean); err == nil {
+		clean = resolved
+	}
+	return strings.ToLower(clean)
 }
 
 const gitTrustMessage = "该仓库的 Git 配置、钩子和属性可以执行任意命令。信任后才能执行提交、暂存、切换分支等写操作。"

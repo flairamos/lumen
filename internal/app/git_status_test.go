@@ -260,7 +260,18 @@ func (r *liveGitRepo) write(name, content string) {
 }
 
 func sameRepoPath(a, b string) bool {
-	return strings.EqualFold(filepath.Clean(filepath.FromSlash(a)), filepath.Clean(filepath.FromSlash(b)))
+	canon := func(p string) string {
+		p = filepath.Clean(filepath.FromSlash(p))
+		if resolved, err := filepath.EvalSymlinks(p); err == nil {
+			p = resolved
+		}
+		return p
+	}
+	a, b = canon(a), canon(b)
+	if runtime.GOOS == "windows" {
+		return strings.EqualFold(a, b)
+	}
+	return a == b
 }
 
 func TestGitStatusLiveQuotedRenameAndUntracked(t *testing.T) {
