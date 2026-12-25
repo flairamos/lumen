@@ -2,7 +2,10 @@
 # Optional Go tools are discovered on PATH and in $GOPATH/bin; missing tools are
 # reported as skipped rather than failing the run.
 param(
-    [switch]$SkipLive
+    [switch]$SkipLive,
+    # Opt-in: the race detector needs CGO_ENABLED=1 and a C toolchain, which the
+    # default windowsgui build deliberately does not use.
+    [switch]$Race
 )
 $ErrorActionPreference = "Stop"
 $root = Split-Path -Parent $PSScriptRoot
@@ -25,8 +28,22 @@ function Resolve-Tool([string]$name) {
 
 $failed = @()
 
+# Untracked Go sources are a risk, not an error: a `git clean -fd` would delete
+# them and they are not recoverable from the history. The check reports them so
+# the pile does not grow unnoticed.
+$untracked = @(git ls-files --others --exclude-standard -- "*.go")
+if ($untracked.Count -gt 0) {
+    Write-Host "==> untracked Go files ($($untracked.Count)) - commit them, `git clean -fd` would delete them:"
+    $untracked | Select-Object -First 20 | ForEach-Object { Write-Host "    $_" }
+    if ($untracked.Count -gt 20) {
+        Write-Host "    ... and $($untracked.Count - 20) more"
+    }
+}
+
 Write-Host "==> gofmt"
-$unformatted = gofmt -l .
+# The local artefact directories are git-ignored scratch space (demo workspaces,
+# screenshots); they must not fail the repository check.
+$unformatted = gofmt -l . | Where-Object { $_ -notmatch '^\.scratch[\\/]' -and $_ -notmatch '^\.shots[\\/]' }
 if ($unformatted) {
     Write-Host "unformatted files:`n$unformatted" -ForegroundColor Red
     $failed += "gofmt"
@@ -41,6 +58,17 @@ if ($LASTEXITCODE -ne 0) { $failed += "go vet" }
 Write-Host "==> go test"
 go test ./... -count=1
 if ($LASTEXITCODE -ne 0) { $failed += "go test" }
+
+if ($Race) {
+    Write-Host "==> go test -race"
+    $env:CGO_ENABLED = "1"
+    try {
+        go test ./... -race -count=1
+        if ($LASTEXITCODE -ne 0) { $failed += "go test -race" }
+    } finally {
+        $env:CGO_ENABLED = "0"
+    }
+}
 
 if (-not $SkipLive) {
     Write-Host "==> live tests (ConPTY / Delve, best effort)"

@@ -36,27 +36,41 @@ func (a *App) openMergeEditor(ch gitChange) {
 	}
 	path := filepath.Join(repo, filepath.FromSlash(ch.Path))
 	a.closeAllOverlays()
+	a.mergeSeq++
+	seq := a.mergeSeq
 	a.mergeStatus = "读取冲突内容…"
 	a.showDrawer = false
 	go func() {
 		data, err := os.ReadFile(path)
 		if err != nil {
-			a.post(func() { a.status = "合并编辑器读取失败: " + err.Error() })
+			a.post(func() {
+				if a.mergeSeq == seq {
+					a.status = "合并编辑器读取失败: " + err.Error()
+				}
+			})
 			return
 		}
 		if looksBinary(data) {
-			a.post(func() { a.status = "二进制冲突不能使用文本合并编辑器: " + ch.Path })
+			a.post(func() {
+				if a.mergeSeq == seq {
+					a.status = "二进制冲突不能使用文本合并编辑器: " + ch.Path
+				}
+			})
 			return
 		}
 		ours, _ := gitShowStage(repo, 2, ch.Path)
 		theirs, _ := gitShowStage(repo, 3, ch.Path)
 		base, _ := gitShowStage(repo, 1, ch.Path)
 		a.post(func() {
-			if a.mergeBusy {
+			if a.mergeSeq != seq || a.mergeBusy {
 				return
 			}
 			a.mergeSource = string(data)
 			a.mergeCRLF = bytes.Contains(data, []byte("\r\n"))
+			// Remember what the file looked like when the merge was opened:
+			// saving over a file that changed in the meantime would drop the
+			// newer content without a word.
+			a.mergeBaseHash = fileContentHash(data)
 			a.mergeBaseAvail = strings.TrimSpace(base) != ""
 			a.mergePath = path
 			a.mergeTitle = ch.DisplayPath()
@@ -88,6 +102,7 @@ func gitShowStage(repo string, stage int, path string) (string, error) {
 }
 
 func (a *App) closeMergeEditor() {
+	a.mergeSeq++
 	a.mergeOpen = false
 	a.mergeBusy = false
 	a.mergeStatus = ""
@@ -112,7 +127,10 @@ func (a *App) applyMergeChoice(mode string) {
 
 // saveMergeEditor writes the result atomically and stages it. Saving with
 // conflict markers left in the file is refused so a broken merge cannot be
-// committed accidentally.
+// committed accidentally. The target path is re-validated against the
+// workspace before anything is written, and the `git add` runs through the
+// trust-gated gitAction pipeline so an untrusted repository cannot stage
+// via a hostile merge result.
 func (a *App) saveMergeEditor() {
 	if a.mergeBusy {
 		return
@@ -127,32 +145,65 @@ func (a *App) saveMergeEditor() {
 		return
 	}
 	path := a.mergePath
+	if path == "" || isNetworkPath(path) || !a.pathInsideRootResolved(path) {
+		a.mergeStatus = "合并目标不在工作区内，已拒绝保存"
+		return
+	}
 	repo := a.gitRepoRoot()
-	if path == "" || repo == "" {
+	if repo == "" {
 		return
 	}
 	a.mergeBusy = true
 	a.mergeStatus = "保存并暂存…"
-	go func() {
-		err := writeFileAtomic(path, textWithLineEnding(result, a.mergeCRLF))
-		if err == nil {
-			_, err = runGitTimeout(repo, 20*time.Second, "--literal-pathspecs", "add", "--", path)
-		}
-		a.post(func() {
+	// The file may have changed on disk since the merge was opened. Writing
+	// over it would drop the newer content, so the merge is refused first.
+	if disk, derr := os.ReadFile(path); derr == nil {
+		if a.mergeBaseHash != [32]byte{} && fileContentHash(disk) != a.mergeBaseHash {
 			a.mergeBusy = false
+			a.mergeStatus = "文件在合并期间被外部修改，已拒绝保存；请重新打开合并编辑器"
+			a.status = "合并目标已被外部修改，未覆盖"
+			return
+		}
+	}
+	// Snapshot the line ending on the UI thread: the background goroutine must
+	// not read an App field the UI thread can change while it runs.
+	crlf := a.mergeCRLF
+	go func() {
+		err := writeFileAtomic(path, textWithLineEnding(result, crlf))
+		a.post(func() {
 			if err != nil {
+				a.mergeBusy = false
 				a.mergeStatus = "保存失败: " + err.Error()
 				a.status = "合并保存失败: " + err.Error()
 				return
 			}
-			for _, tab := range a.allTabs() {
-				a.reloadTabIfChanged(tab)
-			}
-			a.mergeOpen = false
-			a.mergeStatus = ""
-			a.gitRequestRefresh()
-			a.status = "冲突已解决并暂存: " + filepath.Base(path)
-			a.focusEditor()
+			// The file is on disk; staging goes through the trust-gated pipeline
+			// on the UI thread. mergeBusy is released first: an untrusted repo
+			// opens the trust card, which closes this editor, so a cancelled
+			// card must not leave the next merge editor disabled. Trusting the
+			// repo continues straight into the stage.
+			a.mergeBusy = false
+			a.mergeStatus = "等待暂存…"
+			a.gitAction("合并保存…", "已保存并暂存", false, func() error {
+				a.post(func() { a.mergeBusy = true; a.mergeStatus = "保存并暂存…" })
+				_, e := runGitTimeout(repo, 20*time.Second, "--literal-pathspecs", "add", "--", path)
+				a.post(func() {
+					a.mergeBusy = false
+					if e != nil {
+						a.mergeStatus = "文件已保存，但暂存失败: " + e.Error()
+						return
+					}
+					for _, tab := range a.allTabs() {
+						a.reloadTabIfChanged(tab)
+					}
+					a.mergeOpen = false
+					a.mergeStatus = ""
+					a.gitRequestRefresh()
+					a.status = "冲突已解决并暂存: " + filepath.Base(path)
+					a.focusEditor()
+				})
+				return e
+			})
 		})
 	}()
 }

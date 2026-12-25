@@ -1,5 +1,3 @@
-//go:build windows
-
 // debug_service.go wires the internal/dap client to a graphical debugger for
 // the lumen editor. It owns the `dlv dap` subprocess, drives the DAP handshake
 // for a debug session and maintains a lock-protected snapshot of the session
@@ -34,12 +32,8 @@ import (
 	"strconv"
 	"strings"
 	"sync"
-	"syscall"
 	"time"
 	"unicode/utf8"
-	"unsafe"
-
-	"golang.org/x/sys/windows"
 
 	"lumen/internal/dap"
 )
@@ -223,10 +217,10 @@ type debugRefreshState struct {
 type debugController struct {
 	mu sync.Mutex
 
-	cli  *dap.Client    // live DAP connection, nil when not connected
-	cmd  *exec.Cmd      // adapter process, nil once it has been reaped
-	done chan struct{}  // closed when the adapter process exits
-	job  windows.Handle // kill-on-close job holding the adapter process tree
+	cli  *dap.Client   // live DAP connection, nil when not connected
+	cmd  *exec.Cmd     // adapter process, nil once it has been reaped
+	done chan struct{} // closed when the adapter process exits
+	job  debugJob      // kill-on-close job holding the adapter process tree
 
 	// session increments whenever a session starts or stops. Goroutines spawned
 	// for an older session compare it before touching state, so late events from
@@ -415,7 +409,7 @@ func (c *debugController) startResolved(program, workDir, mode, dlvPath string) 
 	cmd.Dir = workDir
 	// The adapter is a console program; hide its window so it does not flash
 	// into view when the GUI editor launches it.
-	cmd.SysProcAttr = &syscall.SysProcAttr{HideWindow: true}
+	debugHideWindow(cmd)
 	logs := &debugLogBuffer{max: debugLogCap}
 	cmd.Stdout = logs
 	cmd.Stderr = logs
@@ -544,7 +538,7 @@ func (c *debugController) Stop() error {
 		c.status = debugStatusIdle
 		c.mu.Unlock()
 		if job != 0 {
-			_ = windows.CloseHandle(job)
+			_ = debugCloseJob(job)
 		}
 		return nil
 	}
@@ -581,7 +575,7 @@ func (c *debugController) Stop() error {
 	if job != 0 {
 		// Disconnect succeeded but the adapter may have left the debuggee
 		// behind; the job is the last ownership anchor for the tree.
-		_ = windows.CloseHandle(job)
+		_ = debugCloseJob(job)
 	}
 
 	c.mu.Lock()
@@ -1891,7 +1885,7 @@ func (c *debugController) abortStart(session uint64, cause error) {
 		}
 	}
 	if job != 0 {
-		_ = windows.CloseHandle(job)
+		_ = debugCloseJob(job)
 	}
 
 	c.mu.Lock()
@@ -1914,7 +1908,7 @@ func (c *debugController) abortStart(session uint64, cause error) {
 
 // detachJobLocked hands the kill-on-close job handle to the caller and clears
 // it, so exactly one teardown path closes it. c.mu must be held.
-func (c *debugController) detachJobLocked() windows.Handle {
+func (c *debugController) detachJobLocked() debugJob {
 	job := c.job
 	c.job = 0
 	return job
@@ -2325,71 +2319,6 @@ func (c *debugController) launchArguments(program, workDir, mode string) map[str
 	}
 	c.mu.Unlock()
 	return args
-}
-
-// debugNewKillJob puts cmd into a Windows job object that kills every process
-// in it when the handle is closed. The adapter starts the debuggee as a child,
-// so closing the job during teardown reliably kills __debug_bin*.exe even when
-// the DAP disconnect failed. It returns 0 when a job cannot be created (for
-// example when the current process is already in a restrictive job);
-// debugTerminateProcessTree then falls back to taskkill /T.
-func debugNewKillJob(cmd *exec.Cmd) windows.Handle {
-	if cmd == nil || cmd.Process == nil {
-		return 0
-	}
-	job, err := windows.CreateJobObject(nil, nil)
-	if err != nil {
-		return 0
-	}
-	var info windows.JOBOBJECT_EXTENDED_LIMIT_INFORMATION
-	info.BasicLimitInformation.LimitFlags = windows.JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE
-	if _, err := windows.SetInformationJobObject(
-		job,
-		uint32(windows.JobObjectExtendedLimitInformation),
-		uintptr(unsafe.Pointer(&info)),
-		uint32(unsafe.Sizeof(info)),
-	); err != nil {
-		_ = windows.CloseHandle(job)
-		return 0
-	}
-	// AssignProcessToJobObject needs a process handle, not a pid.
-	proc, err := windows.OpenProcess(windows.PROCESS_SET_QUOTA|windows.PROCESS_TERMINATE, false, uint32(cmd.Process.Pid))
-	if err != nil {
-		_ = windows.CloseHandle(job)
-		return 0
-	}
-	defer windows.CloseHandle(proc)
-	if err := windows.AssignProcessToJobObject(job, proc); err != nil {
-		_ = windows.CloseHandle(job)
-		return 0
-	}
-	return job
-}
-
-// debugTerminateProcessTree force-kills cmd and every process it spawned. The
-// job handle (when non-zero) is consumed. taskkill /T runs before the parent is
-// killed, otherwise Windows re-parents the children and /T can no longer find
-// them.
-func debugTerminateProcessTree(cmd *exec.Cmd, job windows.Handle) {
-	if job != 0 {
-		// KILL_ON_JOB_CLOSE terminates the adapter and every process it
-		// spawned, including the debuggee, so no taskkill fallback is needed.
-		if err := windows.CloseHandle(job); err == nil {
-			return
-		}
-	}
-	if cmd == nil || cmd.Process == nil || cmd.Process.Pid <= 0 {
-		return
-	}
-	// Bound the fallback: a wedged taskkill must not freeze session teardown.
-	ctx, cancel := context.WithTimeout(context.Background(), debugProcWait)
-	defer cancel()
-	kill := exec.CommandContext(ctx, "taskkill", "/T", "/F", "/PID", strconv.Itoa(cmd.Process.Pid))
-	kill.SysProcAttr = &syscall.SysProcAttr{HideWindow: true}
-	_ = kill.Run()
-	// The adapter may already be gone (taskkill /T then fails); make sure the
-	// parent itself is dead as well.
-	_ = cmd.Process.Kill()
 }
 
 // notifyEvent hands msg to the OnEvent callback outside the lock. It is used

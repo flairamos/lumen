@@ -2,11 +2,13 @@ package app
 
 import (
 	"bytes"
+	"context"
 	"errors"
 	"os"
 	"os/exec"
 	"path/filepath"
 	"strings"
+	"time"
 )
 
 const (
@@ -69,24 +71,31 @@ func ensureWorkspaceSettingsIgnored(root string) (changed bool, note string) {
 	}
 	block := prefix + settingsIgnoreMarker + nl + settingsIgnorePattern + nl
 
-	f, err := os.OpenFile(path, os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0o600)
-	if err != nil {
-		return false, "无法更新 .gitignore: " + err.Error()
-	}
-	if _, err := f.WriteString(block); err != nil {
-		_ = f.Close()
-		return false, "无法更新 .gitignore: " + err.Error()
-	}
-	if err := f.Close(); err != nil {
+	if err := writeFileAtomic(path, append(append([]byte(nil), data...), []byte(block)...)); err != nil {
 		return false, "无法更新 .gitignore: " + err.Error()
 	}
 	return true, "已将 settings.json 加入 .gitignore"
 }
 
+// runGitQuiet runs a git query that only needs its exit status. It keeps the
+// same timeout, handle and environment rules as the panel's git calls so a
+// hung repository cannot pin a goroutine forever.
 func runGitQuiet(root string, args ...string) error {
-	cmd := exec.Command("git", append([]string{"-C", root}, args...)...)
+	ctx, cancel := context.WithTimeout(context.Background(), 8*time.Second)
+	defer cancel()
+	full, err := gitArgs(root, args...)
+	if err != nil {
+		return err
+	}
+	cmd := exec.CommandContext(ctx, "git", full...)
 	hideToolWindow(cmd)
-	return cmd.Run()
+	cmd.WaitDelay = gitWaitDelay
+	cmd.Env = gitEnv()
+	wait, err := startProcess(ctx, cmd)
+	if err != nil {
+		return err
+	}
+	return wait()
 }
 
 func gitExitCode(err error, code int) bool {

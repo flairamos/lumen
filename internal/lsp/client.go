@@ -91,6 +91,9 @@ type process struct {
 	cmd    *exec.Cmd
 	stdin  io.WriteCloser
 	stdout io.ReadCloser
+	// job owns the server and every process it spawns in a Windows job object;
+	// zero outside Windows or when the job could not be created.
+	job uintptr
 }
 
 func (p *process) Read(b []byte) (int, error)  { return p.stdout.Read(b) }
@@ -102,6 +105,16 @@ func (p *process) Close() error {
 		err = outErr
 	}
 	return err
+}
+
+// killTree terminates the server and every child process it spawned by closing
+// the kill-on-close job handle. It is a fallback-safe no-op outside Windows or
+// when the job could not be created.
+func (p *process) killTree() {
+	if p.job != 0 {
+		closeProcessJob(p.job)
+		p.job = 0
+	}
 }
 
 // Dial returns a client that speaks LSP over rw.
@@ -153,7 +166,7 @@ func Start(cmd []string, dir string) (*Client, error) {
 		_ = stderr.Close()
 		return nil, fmt.Errorf("lsp: Start %q: %w", cmd[0], err)
 	}
-	proc := &process{cmd: child, stdin: stdin, stdout: stdout}
+	proc := &process{cmd: child, stdin: stdin, stdout: stdout, job: attachProcessJob(child)}
 	client := newClient(proc)
 	client.proc = proc
 	client.stderr = newStderrBuffer(stderrLimit)
@@ -232,6 +245,7 @@ func (c *Client) closeProcess() error {
 	select {
 	case <-c.readDone:
 	case <-time.After(closeGrace):
+		c.proc.killTree()
 		_ = c.proc.cmd.Process.Kill()
 		_ = c.proc.stdout.Close()
 		select {
@@ -247,12 +261,16 @@ func (c *Client) closeProcess() error {
 	select {
 	case <-waitCh:
 	case <-time.After(closeGrace):
+		c.proc.killTree()
 		_ = c.proc.cmd.Process.Kill()
 		select {
 		case <-waitCh:
 		case <-time.After(closeGrace):
 		}
 	}
+	// The server may have exited while helpers it spawned (go list, module
+	// downloads) are still running. Closing the job reaps them too.
+	c.proc.killTree()
 	_ = c.proc.stdout.Close()
 	if c.stderrDone != nil {
 		select {

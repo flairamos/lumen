@@ -17,6 +17,7 @@ func (a *App) openGitPrompt(title, hint, initial string, fn func(string)) {
 	a.closeAllOverlays()
 	a.showGitPrompt = true
 	a.gitPromptTitle = title
+	a.gitPromptHint = hint
 	a.gitPromptAction = fn
 	a.gitPromptInput.SetText(initial)
 	if initial != "" {
@@ -45,7 +46,11 @@ func (a *App) gitPromptOverlay(gtx C) D {
 				layout.Rigid(a.txt(a.gitPromptTitle, 11.5, a.ui.TextDim, 600).Layout),
 				layout.Rigid(func(gtx C) D { return D{Size: image.Pt(gtx.Dp(unit.Dp(10)), 0)} }),
 				layout.Flexed(1, func(gtx C) D {
-					return a.textField(gtx, &a.gitPromptInput, "分支名称", 30, 6)
+					hint := a.gitPromptHint
+					if hint == "" {
+						hint = "名称"
+					}
+					return a.textField(gtx, &a.gitPromptInput, hint, 30, 6)
 				}),
 				layout.Rigid(func(gtx C) D {
 					return a.iconButton(gtx, a.overlayAction("git.prompt.ok"), "↵", 14, a.ui.Accent, a.applyGitPrompt)
@@ -59,7 +64,7 @@ func (a *App) gitPromptOverlay(gtx C) D {
 func (a *App) applyGitPrompt() {
 	name := strings.TrimSpace(a.gitPromptInput.Text())
 	if name == "" {
-		a.status = "分支名称不能为空"
+		a.status = "名称不能为空"
 		return
 	}
 	fn := a.gitPromptAction

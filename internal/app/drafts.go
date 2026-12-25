@@ -4,8 +4,10 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
+	"fmt"
 	"os"
 	"path/filepath"
+	"strings"
 	"time"
 )
 
@@ -51,7 +53,10 @@ func (a *App) saveOpenDrafts() {
 		}
 		sum := sha256.Sum256([]byte(tab.Path))
 		file := hex.EncodeToString(sum[:]) + ".draft"
-		if err := os.WriteFile(filepath.Join(dir, file), []byte(text), 0o600); err != nil {
+		// Keep the buffer's line endings: gvcode detects them from the text it
+		// is given, so a CRLF file restored from an LF-only draft would be
+		// rewritten with LF endings and the conflict check could not see it.
+		if err := writeFileAtomic(filepath.Join(dir, file), encodedText(tab, text)); err != nil {
 			continue
 		}
 		drafts = append(drafts, draftEntry{
@@ -63,22 +68,79 @@ func (a *App) saveOpenDrafts() {
 		// drafts the user has not had a chance to recover yet.
 		return
 	}
+	// Merge with the previous manifest. A second crash must not orphan the
+	// drafts of the first one: their files are still on disk, but the manifest
+	// is the only index the recovery prompt uses. If the manifest is damaged,
+	// refuse to overwrite it with a partial list so the old index stays intact
+	// for diagnosis/manual recovery.
+	older, err := readDraftManifest()
+	if err != nil {
+		return
+	}
+	drafts = mergeDraftEntries(drafts, older)
 	data, err := json.MarshalIndent(drafts, "", "  ")
 	if err != nil {
 		return
 	}
-	_ = os.WriteFile(draftManifestPath(), data, 0o600)
+	_ = writeFileAtomic(draftManifestPath(), data)
+}
+
+// readDraftManifest loads the manifest of a previous forced exit. A missing
+// manifest simply means there is nothing to merge; a damaged one is reported as
+// an error so callers do not quietly overwrite the only index of older drafts.
+func readDraftManifest() ([]draftEntry, error) {
+	data, err := os.ReadFile(draftManifestPath())
+	if err != nil {
+		if os.IsNotExist(err) {
+			return nil, nil
+		}
+		return nil, err
+	}
+	var drafts []draftEntry
+	if err := json.Unmarshal(data, &drafts); err != nil {
+		return nil, fmt.Errorf("draft manifest %s: %w", draftManifestPath(), err)
+	}
+	return drafts, nil
+}
+
+// mergeDraftEntries keeps the fresh entries and appends the older ones whose
+// path is not covered yet. Entries are keyed by path so a buffer that is still
+// dirty appears only once.
+func mergeDraftEntries(fresh, older []draftEntry) []draftEntry {
+	seen := make(map[string]bool, len(fresh)+len(older))
+	out := make([]draftEntry, 0, len(fresh)+len(older))
+	for _, d := range fresh {
+		key := strings.ToLower(d.Path)
+		if seen[key] {
+			continue
+		}
+		seen[key] = true
+		out = append(out, d)
+	}
+	for _, d := range older {
+		key := strings.ToLower(d.Path)
+		if seen[key] || d.File == "" {
+			continue
+		}
+		// Only keep an older entry whose draft file is still on disk.
+		if _, err := os.Stat(filepath.Join(draftDir(), d.File)); err != nil {
+			continue
+		}
+		seen[key] = true
+		out = append(out, d)
+	}
+	return out
 }
 
 // loadDrafts reads the manifest left by a previous forced exit. Draft contents
 // are only loaded when the user asks to recover them.
 func (a *App) loadDrafts() {
-	data, err := os.ReadFile(draftManifestPath())
+	drafts, err := readDraftManifest()
 	if err != nil {
+		a.status = "草稿清单解析失败，已保留原文件"
 		return
 	}
-	var drafts []draftEntry
-	if err := json.Unmarshal(data, &drafts); err != nil {
+	if len(drafts) == 0 {
 		return
 	}
 	a.drafts = drafts
@@ -95,7 +157,7 @@ func (a *App) recoverDrafts() {
 		a.status = "没有可恢复的草稿"
 		return
 	}
-	recovered, skipped := 0, 0
+	recovered, skipped, conflicted := 0, 0, 0
 	remaining := make([]draftEntry, 0, len(a.drafts))
 	for _, draft := range a.drafts {
 		data, err := os.ReadFile(filepath.Join(draftDir(), draft.File))
@@ -114,9 +176,37 @@ func (a *App) recoverDrafts() {
 			remaining = append(remaining, draft)
 			continue
 		}
+		// The file may have been edited on disk after the crash. The usual
+		// case is that the disk still holds the pre-crash content, and the
+		// draft is the newer version — restoring it is exactly what the user
+		// asked for. Only a file that was touched *after* the crash may have
+		// content worth protecting, so the modification time decides, not the
+		// mere difference in content.
+		diskDiffers := false
+		if disk, derr := os.ReadFile(draft.Path); derr == nil {
+			diskDiffers = fileContentHash(disk) != fileContentHash(data)
+		}
+		editedAfterCrash := false
+		if diskDiffers {
+			crashAt := draft.SavedAt
+			if fi, ferr := os.Stat(filepath.Join(draftDir(), draft.File)); ferr == nil {
+				crashAt = fi.ModTime()
+			}
+			if fi, ferr := os.Stat(draft.Path); ferr == nil && fi.ModTime().After(crashAt) {
+				editedAfterCrash = true
+			}
+		}
 		tab.Editor.SetText(string(data))
 		tab.Dirty = true
 		tab.DraftFile = draft.File
+		if editedAfterCrash {
+			// The baseline now describes the draft instead of the file on
+			// disk, so externalSaveConflict reports the difference and the
+			// conflict card asks the user before anything is overwritten.
+			tab.loadedHash = fileContentHash(data)
+			tab.hashReady = true
+			conflicted++
+		}
 		a.onEditorChange(tab)
 		recovered++
 		// Keep the draft file until this buffer is saved successfully. If the
@@ -127,10 +217,13 @@ func (a *App) recoverDrafts() {
 	if len(remaining) == 0 {
 		_ = os.Remove(draftManifestPath())
 	} else if data, err := json.MarshalIndent(remaining, "", "  "); err == nil {
-		_ = os.WriteFile(draftManifestPath(), data, 0o600)
+		_ = writeFileAtomic(draftManifestPath(), data)
 	}
 	if recovered > 0 {
 		a.status = "已恢复 " + itoa(recovered) + " 个未保存草稿"
+		if conflicted > 0 {
+			a.status += "（" + itoa(conflicted) + " 个文件在崩溃后被外部修改，保存前会再次确认）"
+		}
 		if a.showDrawer {
 			a.drawerTab = 0
 			a.updateProblems()
@@ -161,7 +254,7 @@ func (a *App) clearDraftFor(tab *Tab) {
 		return
 	}
 	if data, err := json.MarshalIndent(a.drafts, "", "  "); err == nil {
-		_ = os.WriteFile(draftManifestPath(), data, 0o600)
+		_ = writeFileAtomic(draftManifestPath(), data)
 	}
 }
 

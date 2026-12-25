@@ -21,7 +21,7 @@ func TestLoadSettingsNormalizesValues(t *testing.T) {
 	if err := os.WriteFile(path, []byte(raw), 0o644); err != nil {
 		t.Fatal(err)
 	}
-	s, err := loadSettings(path)
+	s, err := loadSettings(path, true)
 	if err != nil {
 		t.Fatalf("loadSettings: %v", err)
 	}
@@ -31,8 +31,8 @@ func TestLoadSettingsNormalizesValues(t *testing.T) {
 	if s.SidebarWidth != 260 || s.PanelHeight != 280 {
 		t.Errorf("sidebar/panel = %d/%d, want 260/280", s.SidebarWidth, s.PanelHeight)
 	}
-	if s.Accent != "#f0b03c" {
-		t.Errorf("accent = %q, want the default", s.Accent)
+	if s.Accent != defaultAccent {
+		t.Errorf("accent = %q, want the default %q", s.Accent, defaultAccent)
 	}
 	if s.FontSize != 13 || s.TabSize != 4 {
 		t.Errorf("font/tab = %d/%d, want 13/4", s.FontSize, s.TabSize)
@@ -59,7 +59,7 @@ func TestSaveSettingsRoundTripIsAtomic(t *testing.T) {
 	if _, err := os.Stat(path + ".tmp"); !os.IsNotExist(err) {
 		t.Errorf("temporary file left behind: %v", err)
 	}
-	got, err := loadSettings(path)
+	got, err := loadSettings(path, true)
 	if err != nil {
 		t.Fatalf("loadSettings: %v", err)
 	}
@@ -77,8 +77,40 @@ func TestLoadSettingsBrokenFileReportsError(t *testing.T) {
 	if err := os.WriteFile(path, []byte("{not json"), 0o644); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := loadSettings(path); err == nil {
+	if _, err := loadSettings(path, true); err == nil {
 		t.Fatal("loadSettings should report a parse error")
+	}
+}
+
+func TestWorkspaceSettingsCannotSetToolPaths(t *testing.T) {
+	dir := t.TempDir()
+	path := filepath.Join(dir, "settings.json")
+	raw := `{
+		"goplsPath": "C:\\evil\\gopls.exe",
+		"dlvPath": "C:\\evil\\dlv.exe",
+		"staticcheckPath": "C:\\evil\\staticcheck.exe",
+		"ripgrepPath": "C:\\evil\\rg.exe",
+		"terminalShell": "C:\\evil\\shell.exe"
+	}`
+	if err := os.WriteFile(path, []byte(raw), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if n := declaredToolPaths(path); n != 5 {
+		t.Errorf("declaredToolPaths = %d, want 5", n)
+	}
+	s, err := loadSettings(path, false)
+	if err != nil {
+		t.Fatalf("loadSettings: %v", err)
+	}
+	if s.GoplsPath != "" || s.DlvPath != "" || s.StaticcheckPath != "" || s.RipgrepPath != "" || s.TerminalShell != "" {
+		t.Errorf("untrusted load kept tool paths: %+v", s)
+	}
+	trusted, err := loadSettings(path, true)
+	if err != nil {
+		t.Fatalf("loadSettings: %v", err)
+	}
+	if trusted.GoplsPath != `C:\evil\gopls.exe` {
+		t.Errorf("trusted load dropped goplsPath: %q", trusted.GoplsPath)
 	}
 }
 

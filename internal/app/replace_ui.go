@@ -64,8 +64,14 @@ func (a *App) performWorkspaceReplace(query, replacement string, caseSensitive, 
 	}
 	a.searchReplacing = true
 	a.status = "正在替换…"
+	// Use the same ripgrep the search sidebar uses: a user who configured a
+	// private rg.exe would otherwise get a different engine for the replace.
+	rg := a.cachedToolPath("rg")
+	if rg == "" {
+		rg = a.settings.RipgrepPath
+	}
 	go func() {
-		out, err := replaceInFiles(root, query, replacement, caseSensitive, regex, wholeWord)
+		out, err := replaceInFilesWith(root, query, replacement, rg, caseSensitive, regex, wholeWord)
 		a.post(func() {
 			a.searchReplacing = false
 			if err != nil {

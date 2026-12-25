@@ -521,7 +521,16 @@ type generalClientCapabilities struct {
 }
 
 type workspaceClientCapabilities struct {
-	WorkspaceFolders bool `json:"workspaceFolders,omitempty"`
+	WorkspaceFolders bool                             `json:"workspaceFolders,omitempty"`
+	WorkspaceEdit    *workspaceEditClientCapabilities `json:"workspaceEdit,omitempty"`
+}
+
+type workspaceEditClientCapabilities struct {
+	// DocumentChanges advertises support for versioned per-document edits
+	// (documentChanges). Without it a spec-compliant server answers with the
+	// versionless `changes` map, and a rename computed against an older buffer
+	// can silently overwrite newer text.
+	DocumentChanges bool `json:"documentChanges,omitempty"`
 }
 
 type textDocumentClientCapabilities struct {
@@ -618,8 +627,11 @@ func makeInitializeParams(rootPath string) (initializeParams, []WorkspaceFolder)
 		ProcessID:  os.Getpid(),
 		ClientInfo: clientInfo{Name: ClientName},
 		Capabilities: clientCapabilities{
-			General:   generalClientCapabilities{PositionEncodings: []string{PositionEncodingUTF16}},
-			Workspace: workspaceClientCapabilities{WorkspaceFolders: true},
+			General: generalClientCapabilities{PositionEncodings: []string{PositionEncodingUTF16}},
+			Workspace: workspaceClientCapabilities{
+				WorkspaceFolders: true,
+				WorkspaceEdit:    &workspaceEditClientCapabilities{DocumentChanges: true},
+			},
 			TextDocument: textDocumentClientCapabilities{
 				Synchronization:    textDocumentSyncClientCapabilities{DidSave: true},
 				Hover:              hoverClientCapabilities{ContentFormat: []string{MarkupKindMarkdown, MarkupKindPlainText}},

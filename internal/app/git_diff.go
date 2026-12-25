@@ -145,7 +145,9 @@ func previewUntrackedFile(root, rel string) (lines []diffLine, note string) {
 		return nil, "这是一个未跟踪的目录，请展开后查看其中的文件"
 	}
 	full := filepath.Join(root, filepath.FromSlash(rel))
-	st, err := os.Stat(full)
+	// Lstat: a symlink that git reports as untracked must not be followed to
+	// content outside the workspace.
+	st, err := os.Lstat(full)
 	if err != nil {
 		return nil, "无法读取文件: " + shortGitError(err)
 	}
@@ -210,9 +212,27 @@ func diffRenameNote(out string) string {
 	return fmt.Sprintf("重命名：%s → %s（内容未修改）", from, to)
 }
 
+// gitDiffPreview is a finished diff build. raw keeps the exact unified diff so
+// a hunk can be turned into a standalone `git apply` patch; it is empty when the
+// diff exceeded the caps (an inline preview is then not offered).
+type gitDiffPreview struct {
+	lines    []diffLine
+	note     string
+	raw      string
+	tooLarge bool
+}
+
 // buildGitDiff produces the rows shown in the diff overlay. It is called from a
 // background goroutine and never touches App state.
 func buildGitDiff(root, path, origPath string, staged bool) (lines []diffLine, note string) {
+	res := buildGitDiffPreview(root, path, origPath, staged)
+	return res.lines, res.note
+}
+
+// buildGitDiffPreview is buildGitDiff plus the information the inline preview
+// needs: the raw patch text and whether the same caps forced a fallback to the
+// overlay. The caps are unchanged (4 MB / 20000 lines, 8192 runes per line).
+func buildGitDiffPreview(root, path, origPath string, staged bool) gitDiffPreview {
 	paths := []string{path}
 	if staged && origPath != "" && origPath != path {
 		// Both paths let git render the rename instead of a delete plus add.
@@ -220,42 +240,54 @@ func buildGitDiff(root, path, origPath string, staged bool) (lines []diffLine, n
 	}
 	out, err := loadGitDiff(root, paths, staged)
 	if err != nil {
-		return nil, "读取差异失败: " + shortGitError(err)
+		return gitDiffPreview{note: "读取差异失败: " + shortGitError(err)}
 	}
 	truncated := false
+	raw := out
 	if len(out) > maxGitDiffBytes {
 		cut := maxGitDiffBytes
 		if i := strings.LastIndexByte(out[:cut], '\n'); i > 0 {
 			cut = i
 		}
 		out = out[:cut]
+		raw = ""
 		truncated = true
 	}
 	if diffLooksBinary(out) {
-		return nil, "二进制文件，无法显示文本差异"
+		return gitDiffPreview{note: "二进制文件，无法显示文本差异"}
 	}
-	lines = clipDiffLines(parseUnifiedDiff(out))
+	parsed := parseUnifiedDiff(out)
+	tooLarge := truncated || len(parsed) > maxGitDiffLines
+	lines := clipDiffLines(parsed)
 	if truncated {
 		lines = append(lines, diffLine{Kind: ' ', Text: "…（差异过大，仅显示前 4 MB）"})
 	}
+	res := gitDiffPreview{lines: lines, raw: raw, tooLarge: tooLarge}
 	if len(lines) > 0 {
-		return lines, ""
+		return res
 	}
 	if note := diffRenameNote(out); note != "" {
-		return nil, note
+		res.note = note
+		return res
 	}
 	if staged {
-		return nil, "没有差异"
+		res.note = "没有差异"
+		return res
 	}
 	// `git diff` is silent for untracked files. Only synthesize the whole file
 	// after git confirms the path is untracked; otherwise any empty diff
 	// (binary file, mode-only change) would be dumped as text.
 	if !gitPathTracked(root, path) {
 		if lines, note := previewUntrackedFile(root, path); len(lines) > 0 || note != "" {
-			return clipDiffLines(lines), note
+			res.lines = clipDiffLines(lines)
+			res.note = note
+			res.raw = ""
+			res.tooLarge = false
+			return res
 		}
 	}
-	return nil, "没有可显示的文本差异"
+	res.note = "没有可显示的文本差异"
+	return res
 }
 
 // openGitDiff opens the diff overlay for a path when no rename source is
@@ -303,6 +335,25 @@ func (a *App) openGitDiffFrom(path, origPath string, staged bool) {
 			a.diffLines = lines
 		})
 	}()
+}
+
+// showGitDiffLines installs an already-built diff in the floating overlay. The
+// inline preview calls it when a diff exceeded its caps, so the large diff is
+// not fetched from git a second time.
+func (a *App) showGitDiffLines(ch gitChange, staged bool, lines []diffLine) {
+	label := "工作区"
+	if staged {
+		label = "已暂存"
+	}
+	title := fmt.Sprintf("差异 · %s · %s", ch.Path, label)
+	a.closeAllOverlays()
+	a.showDiff = true
+	a.diffTitle = title
+	if len(lines) == 0 {
+		lines = []diffLine{{Kind: ' ', Text: " 没有可显示的文本差异"}}
+	}
+	a.diffLines = lines
+	a.diffList.ScrollTo(0)
 }
 
 // diffLabel styles diff text with wrapping. material.Label's default (MaxLines

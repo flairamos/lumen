@@ -1,6 +1,6 @@
 module lumen
 
-go 1.27.4
+go 1.27.5
 
 require (
 	gioui.org v0.10.3
@@ -18,8 +18,8 @@ require (
 	golang.org/x/exp v0.0.0-20261014143641-f0251eb4aa3e // indirect
 	golang.org/x/exp/shiny v0.0.0-20261014143641-f0251eb4aa3e // indirect
 	golang.org/x/image v0.47.0 // indirect
-	golang.org/x/net v0.61.0 // indirect
-	golang.org/x/text v0.43.0 // indirect
+	golang.org/x/net v0.64.0 // indirect
+	golang.org/x/text v0.44.0 // indirect
 )
 
 replace github.com/oligo/gvcode => ./third_party/gvcode

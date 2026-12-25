@@ -15,16 +15,17 @@
 package searchfiles
 
 import (
+	"bytes"
 	"context"
 	"errors"
 	"fmt"
-	"io"
 	"os"
 	"os/exec"
 	"path/filepath"
 	"runtime"
 	"sort"
 	"strings"
+	"time"
 )
 
 // Engine names reported in Result.Engine.
@@ -214,13 +215,21 @@ func isGitWorktree(root string) bool {
 	if root == "" {
 		return false
 	}
-	cmd := exec.Command("git", "-C", root, "rev-parse", "--is-inside-work-tree")
-	cmd.Stderr = io.Discard
-	out, err := cmd.Output()
+	// Bound the check so a hung repository (network drive, a wedged hook)
+	// cannot pin a goroutine forever.
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	cmd := gitHelperCommand(ctx, "git", root, "rev-parse", "--is-inside-work-tree")
+	var out bytes.Buffer
+	cmd.Stdout = &out
+	wait, err := startProcess(ctx, cmd)
+	if err == nil {
+		err = wait()
+	}
 	if err != nil {
 		return false
 	}
-	return strings.TrimSpace(string(out)) == "true"
+	return strings.TrimSpace(out.String()) == "true"
 }
 
 // collector accumulates hits while enforcing the MaxHits/MaxFiles limits.

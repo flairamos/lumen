@@ -19,18 +19,18 @@ const (
 func (a *App) aboutOverlay(gtx C) D {
 	sz := gtx.Constraints.Max
 	w := min(gtx.Dp(unit.Dp(560)), sz.X-gtx.Dp(unit.Dp(60)))
-	h := min(gtx.Dp(unit.Dp(390)), sz.Y-gtx.Dp(unit.Dp(80)))
+	h := min(gtx.Dp(unit.Dp(448)), sz.Y-gtx.Dp(unit.Dp(64)))
 	x, y := (sz.X-w)/2, (sz.Y-h)/2
 	content := func(gtx C) D {
 		gtx.Constraints.Min = image.Pt(w, h)
 		return layout.Flex{Axis: layout.Vertical}.Layout(gtx,
 			layout.Rigid(func(gtx C) D {
-				return layout.Inset{Left: unit.Dp(22), Right: unit.Dp(10), Top: unit.Dp(9), Bottom: unit.Dp(6)}.Layout(gtx, func(gtx C) D {
+				return layout.Inset{Left: unit.Dp(22), Right: unit.Dp(12), Top: unit.Dp(14), Bottom: unit.Dp(8)}.Layout(gtx, func(gtx C) D {
 					return layout.Flex{Axis: layout.Horizontal, Alignment: layout.Middle}.Layout(gtx,
-						layout.Rigid(a.txt("关于", 12, a.ui.TextDim, 600).Layout),
+						layout.Rigid(a.txt("关于", unit.Sp(15), a.ui.Text, 600).Layout),
 						layout.Flexed(1, flexFill),
 						layout.Rigid(func(gtx C) D {
-							return a.iconButton(gtx, &a.clkAboutClose, "×", 14, a.ui.TextFaint, func() { a.showAbout = false })
+							return a.iconButton(gtx, &a.clkAboutClose, "×", 16, a.ui.TextFaint, func() { a.showAbout = false })
 						}),
 					)
 				})
@@ -49,7 +49,7 @@ func (a *App) aboutOverlay(gtx C) D {
 							return layout.Flex{Axis: layout.Vertical}.Layout(gtx,
 								layout.Rigid(func(gtx C) D {
 									return layout.Flex{Axis: layout.Horizontal, Alignment: layout.Middle}.Layout(gtx,
-										layout.Rigid(a.txt("Lumen", 24, a.ui.Text, 600).Layout),
+										layout.Rigid(a.txt("Lumen", unit.Sp(26), a.ui.Text, 600).Layout),
 										layout.Rigid(func(gtx C) D { return D{Size: image.Pt(gtx.Dp(10), 0)} }),
 										layout.Rigid(func(gtx C) D { return a.badge(gtx, "v"+lumenVersion, a.ui.Accent) }),
 									)
@@ -129,12 +129,16 @@ func (a *App) aboutPathRow(label, path string) layout.Widget {
 					return a.txt(label, 11.5, a.ui.TextFaint, 400).Layout(gtx)
 				}),
 				layout.Flexed(1, func(gtx C) D {
-					if path == "" {
-						path = "未配置"
+					display := path
+					if display == "" {
+						display = "未配置"
 					}
-					return a.txt(path, 10.5, a.ui.TextDim, 400).Layout(gtx)
+					return a.txt(display, 10.5, a.ui.TextDim, 400).Layout(gtx)
 				}),
 				layout.Rigid(func(gtx C) D {
+					if path == "" {
+						return D{}
+					}
 					return a.linkButton(gtx, "about.open:"+label, "打开", func() { shellOpen(path) })
 				}),
 			)

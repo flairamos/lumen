@@ -6,6 +6,8 @@ import (
 	"strings"
 	"testing"
 	"time"
+
+	"github.com/hinshun/vt10x"
 )
 
 // TestLiveVTAlternateScreen exercises the real ConPTY path: a PowerShell child
@@ -33,10 +35,7 @@ func TestLiveVTAlternateScreen(t *testing.T) {
 	}
 	deadline := time.Now().Add(8 * time.Second)
 	for {
-		p.mu.Lock()
-		alt := p.vtAlt
-		p.mu.Unlock()
-		if alt {
+		if viewMode(activeView(p))&vt10x.ModeAltScreen != 0 {
 			break
 		}
 		if time.Now().After(deadline) {
@@ -46,18 +45,11 @@ func TestLiveVTAlternateScreen(t *testing.T) {
 	}
 	deadline = time.Now().Add(5 * time.Second)
 	for {
-		p.vt.Lock()
-		var text strings.Builder
-		for _, line := range p.vtLinesLocked() {
-			text.WriteString(line.text())
-			text.WriteByte('\n')
-		}
-		p.vt.Unlock()
-		if strings.Contains(text.String(), "vt-alt-line") {
+		if strings.Contains(p.gridText(), "vt-alt-line") {
 			break
 		}
 		if time.Now().After(deadline) {
-			t.Fatalf("alternate screen does not contain the expected line: %q", text.String())
+			t.Fatalf("alternate screen does not contain the expected line: %q", p.gridText())
 		}
 		time.Sleep(20 * time.Millisecond)
 	}

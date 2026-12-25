@@ -63,7 +63,7 @@ func ensureLocalGitExcludes(root string) (changed bool) {
 	for _, pattern := range missing {
 		content += pattern + nl
 	}
-	if err := os.WriteFile(path, []byte(content), 0o644); err != nil {
+	if err := writeFileAtomic(path, []byte(content)); err != nil {
 		return false
 	}
 	return true
@@ -102,6 +102,14 @@ func (a *App) setupWorkspaceGitIgnore(root string) {
 	}
 	go func() {
 		cleanupStaleSaveTemps(root)
+		// Opening a workspace must not rewrite files inside a repository the
+		// user has not trusted yet: `.git/info/exclude` and `.gitignore` are
+		// both contents of that checkout.
+		if top, err := runGitTimeout(root, 5*time.Second, "rev-parse", "--show-toplevel"); err == nil {
+			if repo := strings.TrimSpace(top); repo != "" && !gitRepoTrustedPath(repo) {
+				return
+			}
+		}
 		if changed := ensureLocalGitExcludes(root); changed {
 			a.post(func() {
 				if a.root == root {
@@ -126,6 +134,9 @@ func (a *App) setupWorkspaceGitIgnore(root string) {
 // ignoreWorkspaceSettings is the explicit command-palette action for cases the
 // automatic pass skipped (tracked settings.json, unreadable .gitignore, etc.).
 func (a *App) ignoreWorkspaceSettings() {
+	if !a.gitTrustGate() {
+		return
+	}
 	root := a.root
 	if root == "" {
 		a.status = "请先打开工作区"

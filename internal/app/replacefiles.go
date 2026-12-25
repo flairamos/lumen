@@ -43,6 +43,13 @@ func buildReplacePattern(query string, caseSensitive, regex, wholeWord bool) (*r
 // expands $1/$name; literal and whole-word searches insert the replacement
 // verbatim (so a literal `$` is not interpreted as a capture group).
 func replaceInFiles(root, query, replacement string, caseSensitive, regex, wholeWord bool) (replaceSummary, error) {
+	return replaceInFilesWith(root, query, replacement, "", caseSensitive, regex, wholeWord)
+}
+
+// replaceInFilesWith is replaceInFiles with an explicit ripgrep executable, so
+// the workspace replace uses the same tool the user configured as the search
+// sidebar does.
+func replaceInFilesWith(root, query, replacement, ripgrepPath string, caseSensitive, regex, wholeWord bool) (replaceSummary, error) {
 	var out replaceSummary
 	if strings.TrimSpace(root) == "" || query == "" {
 		return out, fmt.Errorf("搜索内容不能为空")
@@ -58,7 +65,7 @@ func replaceInFiles(root, query, replacement string, caseSensitive, regex, whole
 		searchQuery = pattern.String()
 		searchRegex = true
 	}
-	result, err := searchfiles.SearchWith(root, searchQuery, "", searchfiles.Options{
+	result, err := searchfiles.SearchWith(root, searchQuery, ripgrepPath, searchfiles.Options{
 		// Workspace replace only needs enough hits to identify the files; it
 		// re-scans each matched file. A 200k-hit result kept a full line string
 		// per hit and could consume hundreds of MB on generated repos.
@@ -69,6 +76,11 @@ func replaceInFiles(root, query, replacement string, caseSensitive, regex, whole
 	})
 	if err != nil {
 		return out, err
+	}
+	if result.Truncated {
+		// Replacing only the returned prefix would silently leave later
+		// matches untouched while reporting success. Refuse up front instead.
+		return out, fmt.Errorf("匹配结果超过上限（50000 处 / 20000 个文件），未执行替换；请缩小范围后重试")
 	}
 
 	seen := make(map[string]bool, len(result.Hits))
@@ -82,6 +94,17 @@ func replaceInFiles(root, query, replacement string, caseSensitive, regex, whole
 			continue
 		}
 		seen[path] = true
+		// This function writes, so it re-checks what the search engine already
+		// filtered: a symlink or a path outside the workspace must never be
+		// rewritten through.
+		if st, lerr := os.Lstat(path); lerr != nil || !st.Mode().IsRegular() {
+			continue
+		}
+		if rel, rerr := filepath.Rel(root, path); rerr != nil || rel == ".." ||
+			strings.HasPrefix(rel, ".."+string(filepath.Separator)) {
+			out.Errors = append(out.Errors, filepath.Base(path)+": 不在工作区内，已跳过")
+			continue
+		}
 		data, readErr := os.ReadFile(path)
 		if readErr != nil {
 			out.Errors = append(out.Errors, filepath.Base(path)+": "+readErr.Error())

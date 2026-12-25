@@ -3,7 +3,6 @@ package app
 import (
 	"image"
 	"image/color"
-	"math"
 	"strings"
 	"time"
 
@@ -30,8 +29,9 @@ func (a *App) tickFeedback(gtx C) {
 	}
 }
 
-// toastLayer draws the transient feedback pill above the status bar. It takes
-// no input, so it never steals clicks from the editor or open overlays.
+// toastLayer draws the transient feedback pill above the status bar at the
+// bottom-right. It takes no input, so it never steals clicks from the editor
+// or open overlays.
 func (a *App) toastLayer(gtx C) D {
 	if a.toastText == "" || a.toastAt.IsZero() {
 		return D{}
@@ -58,38 +58,61 @@ func (a *App) toastLayer(gtx C) D {
 	if r := []rune(msg); len(r) > 84 {
 		msg = string(r[:84]) + "…"
 	}
-	maxTextW := max(gtx.Dp(unit.Dp(120)), gtx.Constraints.Max.X*40/100)
+	tone := statusToneOf(msg)
+	toneCol := a.ui.Accent
+	icon := icoInfo
+	switch tone {
+	case toneOk:
+		toneCol, icon = a.ui.Ok, icoCheckCircle
+	case toneWarn:
+		toneCol, icon = a.ui.Warn, icoAlert
+	case toneErr:
+		toneCol, icon = a.ui.Err, icoAlert
+	}
+	af := uint8(alpha)
+	maxTextW := max(gtx.Dp(unit.Dp(140)), gtx.Constraints.Max.X*42/100)
 	measure := gtx
 	measure.Constraints.Max.X = maxTextW
-	measure.Constraints.Min.X = 0
+	measure.Constraints.Min = image.Point{}
 	macro := op.Record(gtx.Ops)
-	dims := a.txt(msg, 11.5, withAlpha(a.ui.Text, uint8(alpha)), 500).Layout(measure)
+	dims := a.txt(msg, unit.Sp(12.5), withAlpha(a.ui.Text, af), 500).Layout(measure)
 	call := macro.Stop()
 
-	padX, h := gtx.Dp(unit.Dp(14)), gtx.Dp(unit.Dp(32))
-	sz := image.Pt(min(dims.Size.X+padX*2, maxTextW+padX*2), h)
-	// Keep feedback out of the editor and bottom-panel content: notifications
-	// dock under the title bar at the right edge instead of covering the save
-	// buttons or the line being edited.
-	// Dock inside the editor column: when the sidebar is open a right-edge
-	// toast would cover the search box and explorer controls.
-	left := gtx.Dp(unit.Dp(48))
-	if a.showSidebar {
-		left += gtx.Dp(unit.Dp(float32(a.settings.SidebarWidth)))
+	iconSize := gtx.Dp(unit.Dp(16))
+	gap := gtx.Dp(unit.Dp(9))
+	padL, padR := gtx.Dp(unit.Dp(13)), gtx.Dp(unit.Dp(15))
+	h := gtx.Dp(unit.Dp(40))
+	sz := image.Pt(min(max(dims.Size.X+iconSize+gap+padL+padR, gtx.Dp(unit.Dp(120))), maxTextW+iconSize+gap+padL+padR), h)
+
+	left := gtx.Dp(activityBarWidth)
+	if a.showSidebar && !a.layoutCompact {
+		left += gtx.Dp(unit.Dp(float32(a.settings.SidebarWidth) + 6))
 	}
 	x := gtx.Constraints.Max.X - sz.X - gtx.Dp(unit.Dp(16))
 	if x < left+gtx.Dp(unit.Dp(12)) {
 		x = left + gtx.Dp(unit.Dp(12))
 	}
-	y := gtx.Dp(unit.Dp(44)) + gtx.Dp(unit.Dp(10))
+	y := gtx.Constraints.Max.Y - sz.Y - gtx.Dp(statusBarHeight) - gtx.Dp(unit.Dp(14))
+	if y < gtx.Dp(headerHeight) {
+		y = gtx.Dp(headerHeight)
+	}
 	gtx.Constraints = layout.Exact(gtx.Constraints.Max)
 	off := op.Offset(image.Pt(x, y)).Push(gtx.Ops)
 	defer off.Pop()
-	fillRRect(gtx, image.Rect(0, 0, sz.X, sz.Y), withAlpha(a.ui.Surface3, uint8(min(alpha, 246))), float32(gtx.Dp(unit.Dp(9))))
-	strokeRRect(gtx, image.Rect(0, 0, sz.X, sz.Y), withAlpha(a.ui.Accent, uint8(min(alpha, 120))), float32(gtx.Dp(unit.Dp(9))))
-	fillRRect(gtx, image.Rect(0, 0, gtx.Dp(unit.Dp(3)), sz.Y), withAlpha(a.ui.Accent, uint8(alpha)), float32(gtx.Dp(unit.Dp(2))))
-	textY := (sz.Y - dims.Size.Y) / 2
-	typeOff := op.Offset(image.Pt(padX, textY)).Push(gtx.Ops)
+	bg := withAlpha(a.ui.SurfaceHi, uint8(min(alpha, 250)))
+	border := withAlpha(mixOpaque(a.ui.SurfaceHi, toneCol, 0.45), uint8(min(alpha, 210)))
+	radius := float32(gtx.Dp(unit.Dp(13)))
+	// Soft ambient shadow: two nested rings below the pill.
+	sh := withAlpha(a.ui.Shadow, uint8(float32(alpha)*0.35))
+	fillRRect(gtx, image.Rect(-2, 1, sz.X+2, sz.Y+4), sh, radius+2)
+	fillRRect(gtx, image.Rect(-1, 0, sz.X+1, sz.Y+3), withAlpha(sh, uint8(float32(alpha)*0.55)), radius+1)
+	fillRRect(gtx, image.Rect(0, 0, sz.X, sz.Y), bg, radius)
+	strokeRRect(gtx, image.Rect(0, 0, sz.X, sz.Y), border, radius)
+
+	iconOff := op.Offset(image.Pt(padL, (sz.Y-iconSize)/2)).Push(gtx.Ops)
+	a.drawIcon(gtx, icon, image.Pt(iconSize, iconSize), withAlpha(toneCol, af))
+	iconOff.Pop()
+	typeOff := op.Offset(image.Pt(padL+iconSize+gap, (sz.Y-dims.Size.Y)/2)).Push(gtx.Ops)
 	call.Add(gtx.Ops)
 	typeOff.Pop()
 	return D{Size: sz}
@@ -126,37 +149,48 @@ func (a *App) busyChip(gtx C) D {
 	gtx.Execute(op.InvalidateCmd{At: gtx.Now.Add(120 * time.Millisecond)})
 	phase := (gtx.Now.UnixMilli() / 350) % 4
 	text := label + strings.Repeat("·", int(phase))
-	return layout.Inset{Left: unit.Dp(10)}.Layout(gtx, func(gtx C) D {
-		padX, padY := gtx.Dp(unit.Dp(8)), gtx.Dp(unit.Dp(2))
+	return layout.Inset{Left: unit.Dp(8)}.Layout(gtx, func(gtx C) D {
+		hh := gtx.Dp(unit.Dp(20))
 		macro := op.Record(gtx.Ops)
-		dims := a.txt(text, 10.5, a.ui.Accent, 500).Layout(gtx)
+		measure := gtx
+		measure.Constraints.Min = image.Point{}
+		dims := layout.Inset{Left: unit.Dp(8), Right: unit.Dp(9)}.Layout(measure, func(gtx C) D {
+			gtx.Constraints.Min.Y = hh
+			return layout.Flex{Axis: layout.Horizontal, Alignment: layout.Middle}.Layout(gtx,
+				layout.Rigid(func(gtx C) D { return D{Size: image.Pt(gtx.Dp(11), 0)} }),
+				layout.Rigid(a.txt(text, textTiny, a.ui.Accent, 600).Layout),
+			)
+		})
 		call := macro.Stop()
-		sz := image.Pt(dims.Size.X+2*padX+gtx.Dp(unit.Dp(10)), dims.Size.Y+2*padY)
+		sz := image.Pt(dims.Size.X, hh)
 		gtx.Constraints = layout.Exact(sz)
-		fillRRect(gtx, image.Rect(0, 0, sz.X, sz.Y), withAlpha(a.ui.Accent, 22), float32(sz.Y)/2)
+		radius := float32(sz.Y) / 2
+		fillRRect(gtx, image.Rect(0, 0, sz.X, sz.Y), a.ui.AccentSoft, radius)
+		strokeRRect(gtx, image.Rect(0, 0, sz.X, sz.Y), a.ui.AccentLine, radius)
 		d := gtx.Dp(unit.Dp(5))
 		dy := (sz.Y - d) / 2
-		pulse := int(150 + 80*((gtx.Now.UnixMilli()/350)%2))
-		fillEllipsePx(gtx, float32(padX+d/2), float32(dy+d/2), float32(d)/2, float32(d)/2, withAlpha(a.ui.Accent, uint8(pulse)))
-		off := op.Offset(image.Pt(padX+gtx.Dp(unit.Dp(10)), (sz.Y-dims.Size.Y)/2)).Push(gtx.Ops)
+		pulse := uint8(170 + 70*((gtx.Now.UnixMilli()/350)%2))
+		cx := float32(gtx.Dp(unit.Dp(8))) + float32(d)/2
+		fillEllipsePx(gtx, cx, float32(dy)+float32(d)/2, float32(d)/2, float32(d)/2, withAlpha(a.ui.Accent, pulse))
+		off := op.Offset(image.Pt(0, (sz.Y-dims.Size.Y)/2)).Push(gtx.Ops)
 		call.Add(gtx.Ops)
 		off.Pop()
 		return D{Size: sz}
 	})
 }
 
-// statusProgressLine paints the thin animated accent line at the top of the
-// status bar while a task is running.
+// statusProgressLine paints the thin animated gradient line along the top of
+// the status bar while a task is running.
 func (a *App) statusProgressLine(gtx C, width int) {
 	if a.busyLabel() == "" {
 		return
 	}
+	h := gtx.Dp(unit.Dp(2))
+	fillRectPx(gtx, image.Rect(0, 0, width, h), withAlpha(a.ui.GradFrom, 40))
 	phase := float64((gtx.Now.UnixMilli()/30)%100) / 100
-	alpha := 70 + int(70*(0.5+0.5*math.Sin(2*math.Pi*phase)))
-	fillRectPx(gtx, image.Rect(0, 0, width, gtx.Dp(unit.Dp(2))), withAlpha(a.ui.Accent, uint8(alpha)))
 	segW := width / 5
 	x := int(float64(width-segW) * phase)
-	fillRectPx(gtx, image.Rect(x, 0, x+segW, gtx.Dp(unit.Dp(2))), withAlpha(a.ui.Accent, 190))
+	fillGradient(gtx, image.Rect(x, 0, x+segW, h), a.ui.GradFrom, a.ui.GradTo, true)
 }
 
 func fillRectPx(gtx C, r image.Rectangle, col color.NRGBA) {

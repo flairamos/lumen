@@ -2,20 +2,14 @@ package app
 
 import (
 	"os"
-	"os/exec"
 	"path/filepath"
 	"strings"
 	"testing"
 )
 
 func TestEnsureLocalGitExcludes(t *testing.T) {
-	if _, err := exec.LookPath("git"); err != nil {
-		t.Skip("git not available")
-	}
-	dir := t.TempDir()
-	if out, err := exec.Command("git", "-C", dir, "init", "-q").CombinedOutput(); err != nil {
-		t.Skipf("git init: %v %s", err, out)
-	}
+	repo := newLiveGitRepo(t)
+	dir := repo.dir
 	if !ensureLocalGitExcludes(dir) {
 		t.Fatal("first call did not change the exclude file")
 	}

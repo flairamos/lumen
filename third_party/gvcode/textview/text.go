@@ -610,6 +610,15 @@ func (e *TextView) Selection() (start, end int) {
 // the two ends are clamped to the nearest grapheme cluster boundary. start
 // and end are in runes, and represent offsets into the editor text.
 func (e *TextView) SetCaret(start, end int) {
+	if start == 0 && end == 0 {
+		// Offset 0 is always a valid caret position. Going through
+		// closestToRune here would call makeValid, which builds a fake layout
+		// for the entire document; Editor.SetText ends with SetCaret(0, 0),
+		// so every file open paid a full-document fake layout (tens of MB and
+		// ~20 ms for a 1500-line file) just to move the caret to the start.
+		e.caret.start, e.caret.end = 0, 0
+		return
+	}
 	e.caret.start = e.closestToRune(start).Runes
 	e.caret.end = e.closestToRune(end).Runes
 	e.clampCursorToGraphemes()

@@ -4,6 +4,7 @@ import (
 	"fmt"
 	"image"
 	"image/color"
+	"math"
 	"os"
 	"path/filepath"
 	"strings"
@@ -241,106 +242,501 @@ func (a *App) applyEditorSettings() {
 	a.refreshCompletionTheme()
 }
 
-// welcome shows the empty state: the Gopher mark, quick actions and recent
-// workspaces. It is the first screen on a fresh install, so it doubles as a
-// compact "what can this editor do" page instead of a bare logo.
+// welcome shows the empty state: a responsive hero with the Gopher mark,
+// quick actions and recent workspaces/files. Wide windows use two columns
+// (hero on the left, recents card on the right); compact windows stack the
+// same content in one scrollable column.
+// welcome shows the empty state inside the editor island: a decorative light
+// beam behind a responsive hero (logo, positioning, capability chips, primary
+// actions) and a floating card with recent workspaces/files or a shortcut
+// cheat sheet. Wide windows use two columns; narrow windows stack them in one
+// scrollable column.
 func (a *App) welcome(gtx C) D {
 	a.refreshWelcomeLists()
+	mode := a.mode(gtx)
+	sz := gtx.Constraints.Max
+	pad := gtx.Dp(unit.Dp(28))
+	contentW := min(sz.X-pad*2, gtx.Dp(unit.Dp(1040)))
+	if contentW < gtx.Dp(unit.Dp(240)) {
+		contentW = sz.X
+	}
+	wide := mode.Wide && !mode.Short
 	return layout.Stack{Alignment: layout.Center}.Layout(gtx,
-		layout.Stacked(func(gtx C) D { return D{Size: gtx.Constraints.Max} }),
+		layout.Stacked(func(gtx C) D { a.welcomeBackdrop(gtx, sz.X, sz.Y); return D{Size: sz} }),
 		layout.Stacked(func(gtx C) D {
-			w := min(gtx.Constraints.Max.X, gtx.Dp(unit.Dp(620)))
-			gtx.Constraints = layout.Constraints{Max: image.Pt(w, gtx.Constraints.Max.Y)}
-			return layout.Flex{Axis: layout.Vertical, Alignment: layout.Middle}.Layout(gtx,
-				layout.Rigid(func(gtx C) D {
-					return fixedSize(gtx, 68, 68, func(gtx C) D {
-						a.drawLogomarkBadge(gtx, image.Pt(gtx.Dp(68), gtx.Dp(68)))
-						return D{Size: image.Pt(gtx.Dp(68), gtx.Dp(68))}
-					})
-				}),
-				layout.Rigid(func(gtx C) D {
-					return layout.Inset{Top: unit.Dp(16)}.Layout(gtx, func(gtx C) D {
-						return layout.Flex{Axis: layout.Horizontal, Alignment: layout.Middle}.Layout(gtx,
-							layout.Rigid(a.txt("Lumen", 28, a.ui.Text, 600).Layout),
-							layout.Rigid(func(gtx C) D { return D{Size: image.Pt(gtx.Dp(10), 0)} }),
-							layout.Rigid(func(gtx C) D { return a.badge(gtx, "Go 专用编辑器", a.ui.Accent) }),
-						)
-					})
-				}),
-				layout.Rigid(func(gtx C) D {
-					return layout.Inset{Top: unit.Dp(8)}.Layout(gtx,
-						a.txt("专注 Go 的桌面编辑器 · gopls 智能补全 · Delve 调试 · go vet / staticcheck", 11.5, a.ui.TextDim, 400).Layout)
-				}),
-				layout.Rigid(func(gtx C) D {
-					return layout.Inset{Top: unit.Dp(4)}.Layout(gtx,
-						a.txt("一束光被整形之后，只需要照亮正在发生的那一处。", 10.5, a.ui.TextFaint, 400).Layout)
-				}),
-				layout.Rigid(func(gtx C) D { return D{Size: image.Pt(w, gtx.Dp(unit.Dp(22)))} }),
-				layout.Rigid(func(gtx C) D {
-					if a.root != "" {
-						return a.welcomeWorkspaceActions(gtx)
+			gtx.Constraints = layout.Constraints{Max: image.Pt(contentW, sz.Y)}
+			insetV := unit.Dp(20)
+			if sz.X < gtx.Dp(unit.Dp(560)) {
+				insetV = unit.Dp(14)
+			}
+			return layout.Inset{Top: insetV, Bottom: insetV}.Layout(gtx, func(gtx C) D {
+				return a.welcomeScroll.Layout(gtx, 1, func(gtx C, _ int) D {
+					if wide {
+						return a.welcomeWide(gtx, contentW)
 					}
-					actions := []layout.Widget{
-						a.welcomeButton(gtx, "welcome.open", "打开文件夹", "Ctrl+Shift+O", true, a.pickFolderAsync),
-					}
-					if len(a.recents) > 0 {
-						actions = append(actions, a.welcomeButton(gtx, "welcome.recent", "最近工作区", "Ctrl+Shift+O", false, a.openWorkspacePicker))
-					}
-					actions = append(actions, a.welcomeButton(gtx, "welcome.settings", "打开设置", "Ctrl+,", false, func() { a.openSettingsOverlay() }))
-					return hstack(unit.Dp(10), actions...)(gtx)
-				}),
-				layout.Rigid(func(gtx C) D {
-					recents := a.welcomeWorkspaces
-					if len(recents) == 0 {
-						return D{Size: image.Pt(w, 0)}
-					}
-					rows := make([]layout.Widget, 0, len(recents))
-					for _, root := range recents {
-						rows = append(rows, a.welcomeRecentRow(root))
-					}
-					return layout.Inset{Top: unit.Dp(26)}.Layout(gtx, func(gtx C) D {
-						return layout.Flex{Axis: layout.Vertical}.Layout(gtx,
-							layout.Rigid(func(gtx C) D {
-								return layout.Inset{Left: unit.Dp(4), Bottom: unit.Dp(6)}.Layout(gtx,
-									a.txt("最近工作区", 10, a.ui.TextFaint, 600).Layout)
-							}),
-							layout.Rigid(a.welcomeList(rows)),
-						)
-					})
-				}),
-				layout.Rigid(func(gtx C) D {
-					recents := a.welcomeFiles
-					if len(recents) == 0 {
-						return D{}
-					}
-					return layout.Inset{Top: unit.Dp(22)}.Layout(gtx, func(gtx C) D {
-						gtx.Constraints.Min.X = w
-						return layout.Flex{Axis: layout.Vertical}.Layout(gtx,
-							layout.Rigid(func(gtx C) D {
-								return layout.Inset{Left: unit.Dp(4), Bottom: unit.Dp(6)}.Layout(gtx,
-									a.txt("最近文件", 10, a.ui.TextFaint, 600).Layout)
-							}),
-							layout.Rigid(func(gtx C) D {
-								rows := make([]layout.Widget, 0, len(recents))
-								for _, path := range recents {
-									rows = append(rows, a.welcomeRecentFileRow(path))
-								}
-								return a.welcomeList(rows)(gtx)
-							}),
-						)
-					})
-				}),
-				layout.Rigid(func(gtx C) D {
-					return layout.Inset{Top: unit.Dp(28)}.Layout(gtx, func(gtx C) D {
-						gtx.Constraints.Min.X = 0
-						return a.txt("F1 命令面板   ·   Ctrl+Shift+E 文件树   ·   Ctrl+Shift+F 搜索   ·   Ctrl+` 终端", 10, a.ui.TextFaint, 400).Layout(gtx)
-					})
-				}),
-			)
+					return a.welcomeNarrow(gtx)
+				})
+			})
 		}),
 	)
 }
 
+// welcomeBackdrop paints a soft dotted matrix in the top-right and bottom-left
+// corners of the island. Dots use opaque mixes of the editor background (not
+// low-alpha gradients, which Gio's linear compositing renders far stronger
+// than expected on dark surfaces) so the texture stays quiet and predictable
+// in both themes.
+func (a *App) welcomeBackdrop(gtx C, w, h int) {
+	if w <= 0 || h <= 0 {
+		return
+	}
+	step := gtx.Dp(unit.Dp(26))
+	if step <= 0 {
+		return
+	}
+	dot := max(2, gtx.Dp(unit.Dp(2)))
+	radius := float32(min(w, h)) * 0.58
+	cluster := func(ax, ay, r float32) {
+		x0 := max(0, int(ax-r))
+		x1 := min(w, int(ax+r))
+		y0 := max(0, int(ay-r))
+		y1 := min(h, int(ay+r))
+		for y := (y0/step + 1) * step; y < y1; y += step {
+			for x := (x0/step + 1) * step; x < x1; x += step {
+				dx := (float32(x) - ax) / r
+				dy := (float32(y) - ay) / r
+				d2 := dx*dx + dy*dy
+				if d2 >= 1 {
+					continue
+				}
+				fade := 1 - float32(math.Sqrt(float64(d2)))
+				if fade < 0.12 {
+					continue
+				}
+				col := mixOpaque(a.ui.Bg, a.ui.AccentAlt, 0.26*fade)
+				fillRRect(gtx, image.Rect(x, y, x+dot, y+dot), col, float32(dot)/2)
+			}
+		}
+	}
+	cluster(float32(w)*0.88, float32(h)*0.16, radius)
+	cluster(float32(w)*0.08, float32(h)*0.92, radius*0.8)
+}
+
+func (a *App) welcomeWide(gtx C, w int) D {
+	return layout.Flex{Axis: layout.Horizontal, Alignment: layout.Middle}.Layout(gtx,
+		layout.Flexed(1, func(gtx C) D {
+			return layout.Inset{Right: unit.Dp(26)}.Layout(gtx, func(gtx C) D {
+				return a.welcomeHero(gtx, false)
+			})
+		}),
+		layout.Rigid(func(gtx C) D {
+			sideW := min(gtx.Dp(unit.Dp(408)), w*42/100)
+			gtx.Constraints = layout.Constraints{Min: image.Pt(sideW, 0), Max: image.Pt(sideW, gtx.Constraints.Max.Y)}
+			return a.welcomeSide(gtx)
+		}),
+	)
+}
+
+func (a *App) welcomeNarrow(gtx C) D {
+	return layout.Flex{Axis: layout.Vertical}.Layout(gtx,
+		layout.Rigid(func(gtx C) D {
+			return layout.Inset{Bottom: unit.Dp(24)}.Layout(gtx, func(gtx C) D {
+				return a.welcomeHero(gtx, true)
+			})
+		}),
+		layout.Rigid(func(gtx C) D { return a.welcomeSide(gtx) }),
+	)
+}
+
+// welcomeHero renders the brand block and primary actions. center aligns the
+// column for compact windows.
+// welcomeHero renders the brand block and primary actions. center aligns the
+// column for compact windows; narrow heroes shrink the logo tile and gaps so
+// the recent-workspaces card stays visible without scrolling on 480dp windows.
+func (a *App) welcomeHero(gtx C, center bool) D {
+	align := layout.Start
+	if center {
+		align = layout.Middle
+	}
+	compact := gtx.Constraints.Max.X > 0 && gtx.Constraints.Max.X < gtx.Dp(unit.Dp(560))
+	tileD := unit.Dp(80)
+	logoD := unit.Dp(50)
+	topTitle := unit.Dp(20)
+	topSub := unit.Dp(12)
+	topFeatures := unit.Dp(20)
+	topActions := unit.Dp(24)
+	topShortcuts := unit.Dp(22)
+	if compact {
+		tileD, logoD = unit.Dp(64), unit.Dp(40)
+		topTitle, topSub = unit.Dp(14), unit.Dp(9)
+		topFeatures, topActions, topShortcuts = unit.Dp(14), unit.Dp(18), unit.Dp(14)
+	}
+	return layout.Flex{Axis: layout.Vertical, Alignment: align}.Layout(gtx,
+		layout.Rigid(func(gtx C) D {
+			d := gtx.Dp(tileD)
+			tile := image.Rect(0, 0, d, d)
+			r := float32(d) * 0.3
+			fillGlow(gtx, image.Rect(4, 4, d-4, d-4), r, a.ui.AccentAlt, 10, 0.55)
+			fillGradientRRect(gtx, tile, r, a.ui.GradFrom, a.ui.GradTo, true)
+			inner := tile.Inset(2)
+			fillRRect(gtx, inner, a.ui.SurfaceHi, r-2)
+			if a.dark {
+				strokeRRect(gtx, inner, mixOpaque(a.ui.SurfaceHi, a.ui.Text, 0.08), r-2)
+			}
+			gd := gtx.Dp(logoD)
+			off := op.Offset(image.Pt((d-gd)/2, (d-gd)/2)).Push(gtx.Ops)
+			a.drawLogomark(gtx, image.Pt(gd, gd))
+			off.Pop()
+			gtx.Constraints = layout.Exact(image.Pt(d, d))
+			return D{Size: image.Pt(d, d)}
+		}),
+		layout.Rigid(func(gtx C) D {
+			return layout.Inset{Top: topTitle}.Layout(gtx, func(gtx C) D {
+				return layout.Flex{Axis: layout.Horizontal, Alignment: layout.Middle}.Layout(gtx,
+					layout.Rigid(a.txt("Lumen", textHero, a.ui.Text, 600).Layout),
+					layout.Rigid(func(gtx C) D { return D{Size: image.Pt(gtx.Dp(12), 0)} }),
+					layout.Rigid(func(gtx C) D {
+						label := "Go 专用编辑器"
+						hh := gtx.Dp(unit.Dp(24))
+						measure := gtx
+						measure.Constraints.Min = image.Point{}
+						macro := op.Record(gtx.Ops)
+						dims := layout.Inset{Left: unit.Dp(10), Right: unit.Dp(10)}.Layout(measure, func(gtx C) D {
+							gtx.Constraints.Min.Y = hh
+							return layout.Flex{Axis: layout.Horizontal, Alignment: layout.Middle}.Layout(gtx,
+								layout.Rigid(a.txt(label, textTiny, a.ui.Accent, 600).Layout),
+							)
+						})
+						call := macro.Stop()
+						sz := image.Pt(dims.Size.X, hh)
+						gtx.Constraints = layout.Exact(sz)
+						fillRRect(gtx, image.Rect(0, 0, sz.X, sz.Y), a.ui.AccentSoft, float32(sz.Y)/2)
+						strokeRRect(gtx, image.Rect(0, 0, sz.X, sz.Y), a.ui.AccentLine, float32(sz.Y)/2)
+						off := op.Offset(image.Pt(0, (sz.Y-dims.Size.Y)/2)).Push(gtx.Ops)
+						call.Add(gtx.Ops)
+						off.Pop()
+						return D{Size: sz}
+					}),
+				)
+			})
+		}),
+		layout.Rigid(func(gtx C) D {
+			return layout.Inset{Top: topSub}.Layout(gtx,
+				a.txt("简洁、专注的 Go 代码编辑器", textTitle, a.ui.TextDim, 500).Layout)
+		}),
+		layout.Rigid(func(gtx C) D {
+			return layout.Inset{Top: unit.Dp(5)}.Layout(gtx,
+				a.txt("gopls 智能补全 · Delve 调试 · 即时错误提示 · 内置终端", textSmall, a.ui.TextFaint, 400).Layout)
+		}),
+		layout.Rigid(func(gtx C) D {
+			return layout.Inset{Top: topFeatures}.Layout(gtx, func(gtx C) D { return a.welcomeFeatures(gtx) })
+		}),
+		layout.Rigid(func(gtx C) D {
+			return layout.Inset{Top: topActions}.Layout(gtx, func(gtx C) D { return a.welcomeActions(gtx, center) })
+		}),
+		layout.Rigid(func(gtx C) D {
+			return layout.Inset{Top: topShortcuts}.Layout(gtx, func(gtx C) D { return a.welcomeShortcutStrip(gtx) })
+		}),
+	)
+}
+
+// welcomeFeatures is the capability chip row; on narrow widths it degrades to
+// two short text lines so the hero never overflows horizontally.
+// welcomeFeatures is the capability chip row; on narrow widths it wraps into a
+// 2×2 grid so the hero never overflows horizontally.
+func (a *App) welcomeFeatures(gtx C) D {
+	items := []struct {
+		id    iconID
+		label string
+	}{
+		{icoSparkle, "智能补全"},
+		{icoBug, "图形化调试"},
+		{icoShieldCheck, "即时诊断"},
+		{icoTerminal, "内置终端"},
+	}
+	chip := func(id iconID, label string) layout.Widget {
+		return func(gtx C) D {
+			hh := gtx.Dp(unit.Dp(32))
+			measure := gtx
+			measure.Constraints.Min = image.Point{}
+			macro := op.Record(gtx.Ops)
+			dims := layout.Inset{Left: unit.Dp(10), Right: unit.Dp(12)}.Layout(measure, func(gtx C) D {
+				gtx.Constraints.Min.Y = hh
+				gtx.Constraints.Max.Y = hh
+				return layout.Flex{Axis: layout.Horizontal, Alignment: layout.Middle}.Layout(gtx,
+					layout.Rigid(func(gtx C) D {
+						d := gtx.Dp(unit.Dp(14))
+						gtx.Constraints = layout.Exact(image.Pt(d, d))
+						a.drawIcon(gtx, id, image.Pt(d, d), a.ui.Accent)
+						return D{Size: image.Pt(d, d)}
+					}),
+					layout.Rigid(func(gtx C) D { return D{Size: image.Pt(gtx.Dp(7), 0)} }),
+					layout.Rigid(a.txt(label, textSmall, a.ui.TextDim, 500).Layout),
+				)
+			})
+			call := macro.Stop()
+			sz := image.Pt(dims.Size.X, hh)
+			gtx.Constraints = layout.Exact(sz)
+			fillRRect(gtx, image.Rect(0, 0, sz.X, sz.Y), a.ui.Surface, float32(gtx.Dp(unit.Dp(10))))
+			strokeRRect(gtx, image.Rect(0, 0, sz.X, sz.Y), a.ui.LineSoft, float32(gtx.Dp(unit.Dp(10))))
+			off := op.Offset(image.Pt(0, (sz.Y-dims.Size.Y)/2)).Push(gtx.Ops)
+			call.Add(gtx.Ops)
+			off.Pop()
+			return D{Size: sz}
+		}
+	}
+	row := func(list []layout.Widget) D {
+		children := make([]layout.FlexChild, 0, len(list)*2)
+		for i, w := range list {
+			w := w
+			if i > 0 {
+				children = append(children, layout.Rigid(func(gtx C) D { return D{Size: image.Pt(gtx.Dp(8), 0)} }))
+			}
+			children = append(children, layout.Rigid(w))
+		}
+		return layout.Flex{Axis: layout.Horizontal, Alignment: layout.Middle}.Layout(gtx, children...)
+	}
+	if gtx.Constraints.Max.X < gtx.Dp(unit.Dp(420)) {
+		return layout.Flex{Axis: layout.Vertical}.Layout(gtx,
+			layout.Rigid(func(gtx C) D {
+				return row([]layout.Widget{chip(items[0].id, items[0].label), chip(items[1].id, items[1].label)})
+			}),
+			layout.Rigid(func(gtx C) D { return D{Size: image.Pt(0, gtx.Dp(8))} }),
+			layout.Rigid(func(gtx C) D {
+				return row([]layout.Widget{chip(items[2].id, items[2].label), chip(items[3].id, items[3].label)})
+			}),
+		)
+	}
+	return row([]layout.Widget{
+		chip(items[0].id, items[0].label),
+		chip(items[1].id, items[1].label),
+		chip(items[2].id, items[2].label),
+		chip(items[3].id, items[3].label),
+	})
+}
+
+// welcomeActionItems returns the primary/secondary actions for the current
+// workspace state.
+// welcomeActionItems returns the primary/secondary actions for the current
+// workspace state.
+func (a *App) welcomeActionItems() []layout.Widget {
+	var items []layout.Widget
+	if a.root == "" {
+		items = append(items, func(gtx C) D {
+			return a.welcomeButton(gtx, "welcome.open", "打开文件夹", "Ctrl+Shift+O", icoFolderOpen, true, a.pickFolderAsync)(gtx)
+		})
+		if len(a.recents) > 0 {
+			items = append(items, func(gtx C) D {
+				return a.welcomeButton(gtx, "welcome.recent", "最近工作区", "", icoFolder, false, a.openWorkspacePicker)(gtx)
+			})
+		}
+		items = append(items, func(gtx C) D {
+			return a.welcomeButton(gtx, "welcome.settings", "打开设置", "Ctrl+,", icoSliders, false, func() { a.openSettingsOverlay() })(gtx)
+		})
+		return items
+	}
+	items = append(items,
+		func(gtx C) D {
+			return a.welcomeButton(gtx, "welcome.tree", "浏览文件", "Ctrl+Shift+E", icoFolderOpen, true, func() {
+				a.closeAllOverlays()
+				a.showSidebar = true
+				a.sidebarTab = 0
+				a.treeQuery = ""
+				a.treeInput.SetText("")
+				a.rebuildTreeRows()
+			})(gtx)
+		},
+		func(gtx C) D {
+			return a.welcomeButton(gtx, "welcome.new", "新建文件", "Ctrl+N", icoNewFile, false, a.newFile)(gtx)
+		},
+		func(gtx C) D {
+			return a.welcomeButton(gtx, "welcome.palette", "命令面板", "F1", icoSearch, false, a.openPalette)(gtx)
+		},
+	)
+	return items
+}
+
+func (a *App) welcomeActions(gtx C, center bool) D {
+	items := a.welcomeActionItems()
+	// Three pills need roughly 540dp side by side; below that they stack into
+	// a tidy column.
+	if gtx.Constraints.Max.X < gtx.Dp(unit.Dp(560)) {
+		children := make([]layout.FlexChild, 0, len(items)*2)
+		for i, item := range items {
+			item := item
+			if i > 0 {
+				children = append(children, layout.Rigid(func(gtx C) D { return D{Size: image.Pt(0, gtx.Dp(unit.Dp(9)))} }))
+			}
+			children = append(children, layout.Rigid(item))
+		}
+		return layout.Flex{Axis: layout.Vertical, Alignment: layout.Middle}.Layout(gtx, children...)
+	}
+	row := func(gtx C) D {
+		children := make([]layout.FlexChild, 0, len(items)*2)
+		for i, item := range items {
+			item := item
+			if i > 0 {
+				children = append(children, layout.Rigid(func(gtx C) D { return D{Size: image.Pt(gtx.Dp(unit.Dp(10)), 0)} }))
+			}
+			children = append(children, layout.Rigid(item))
+		}
+		return layout.Flex{Axis: layout.Horizontal, Alignment: layout.Middle}.Layout(gtx, children...)
+	}
+	if center {
+		return layout.Flex{Axis: layout.Vertical, Alignment: layout.Middle}.Layout(gtx, layout.Rigid(row))
+	}
+	return row(gtx)
+}
+
+// welcomeSide is the right-hand card: recent workspaces/files, or a shortcut
+// cheat sheet when nothing recent exists yet.
+// welcomeSide is the right-hand card: recent workspaces/files, or a shortcut
+// cheat sheet when nothing recent exists yet.
+func (a *App) welcomeSide(gtx C) D {
+	recents := a.welcomeWorkspaces
+	files := a.welcomeFiles
+	if len(recents) == 0 && len(files) == 0 {
+		return a.welcomeCard(gtx, func(gtx C) D {
+			return layout.Flex{Axis: layout.Vertical}.Layout(gtx,
+				layout.Rigid(func(gtx C) D { return a.welcomeSectionHeader(gtx, "快速上手", icoSparkle, 0) }),
+				layout.Rigid(func(gtx C) D { return a.welcomeTips(gtx) }),
+			)
+		})
+	}
+	return a.welcomeCard(gtx, func(gtx C) D {
+		return layout.Flex{Axis: layout.Vertical}.Layout(gtx,
+			layout.Rigid(func(gtx C) D { return a.welcomeSectionHeader(gtx, "最近工作区", icoFolderOpen, len(recents)) }),
+			layout.Rigid(func(gtx C) D {
+				if len(recents) == 0 {
+					return layout.Inset{Top: unit.Dp(2), Bottom: unit.Dp(2)}.Layout(gtx,
+						a.txt("暂无最近工作区", textSmall, a.ui.TextFaint, 400).Layout)
+				}
+				rows := make([]layout.FlexChild, 0, len(recents))
+				for _, root := range recents {
+					root := root
+					rows = append(rows, layout.Rigid(a.welcomeRecentRow(root)))
+				}
+				return layout.Flex{Axis: layout.Vertical}.Layout(gtx, rows...)
+			}),
+			layout.Rigid(func(gtx C) D {
+				if len(files) == 0 {
+					return D{}
+				}
+				return layout.Inset{Top: unit.Dp(16)}.Layout(gtx, func(gtx C) D {
+					return layout.Flex{Axis: layout.Vertical}.Layout(gtx,
+						layout.Rigid(func(gtx C) D { return a.welcomeSectionHeader(gtx, "最近文件", icoFile, len(files)) }),
+						layout.Rigid(func(gtx C) D {
+							rows := make([]layout.FlexChild, 0, len(files))
+							for _, p := range files {
+								p := p
+								rows = append(rows, layout.Rigid(a.welcomeRecentFileRow(p)))
+							}
+							return layout.Flex{Axis: layout.Vertical}.Layout(gtx, rows...)
+						}),
+					)
+				})
+			}),
+		)
+	})
+}
+
+// welcomeCard measures its content and paints an auto-height card around it.
+// welcomeCard measures its content and paints an auto-height floating card.
+func (a *App) welcomeCard(gtx C, build func(gtx C) D) D {
+	w := gtx.Constraints.Max.X
+	macro := op.Record(gtx.Ops)
+	inner := layout.Inset{Left: unit.Dp(14), Right: unit.Dp(14), Top: unit.Dp(16), Bottom: unit.Dp(14)}.Layout(gtx, func(gtx C) D {
+		gtx.Constraints.Min.X = gtx.Constraints.Max.X
+		return build(gtx)
+	})
+	call := macro.Stop()
+	sz := image.Pt(w, inner.Size.Y)
+	gtx.Constraints = layout.Exact(sz)
+	rect := image.Rect(0, 0, sz.X, sz.Y)
+	radius := float32(gtx.Dp(radiusXl))
+	a.island(gtx, rect, radius, a.ui.SurfaceHi, a.ui.Line, true)
+	stack := clip.UniformRRect(rect, int(radius)).Push(gtx.Ops)
+	call.Add(gtx.Ops)
+	stack.Pop()
+	return D{Size: sz}
+}
+
+func (a *App) welcomeSectionHeader(gtx C, title string, icon iconID, count int) D {
+	children := []layout.FlexChild{
+		layout.Rigid(func(gtx C) D {
+			d := gtx.Dp(unit.Dp(14))
+			gtx.Constraints = layout.Exact(image.Pt(d, d))
+			a.drawIcon(gtx, icon, image.Pt(d, d), a.ui.Accent)
+			return D{Size: image.Pt(d, d)}
+		}),
+		layout.Rigid(func(gtx C) D { return D{Size: image.Pt(gtx.Dp(8), 0)} }),
+		layout.Rigid(func(gtx C) D {
+			return a.txt(title, textSmall, a.ui.TextDim, 600).Layout(gtx)
+		}),
+	}
+	if count > 0 {
+		children = append(children,
+			layout.Rigid(func(gtx C) D { return D{Size: image.Pt(gtx.Dp(7), 0)} }),
+			layout.Rigid(func(gtx C) D {
+				return a.countPill(gtx, itoa(count), a.ui.TextFaint, a.ui.Surface2)
+			}),
+		)
+	}
+	children = append(children, layout.Flexed(1, flexFill))
+	return layout.Inset{Left: unit.Dp(6), Bottom: unit.Dp(8), Top: unit.Dp(2)}.Layout(gtx, func(gtx C) D {
+		return layout.Flex{Axis: layout.Horizontal, Alignment: layout.Middle}.Layout(gtx, children...)
+	})
+}
+
+// welcomeTips is the shortcut cheat sheet shown when there is nothing recent.
+// welcomeTips is the shortcut cheat sheet shown when there is nothing recent.
+func (a *App) welcomeTips(gtx C) D {
+	tips := []struct{ key, label string }{
+		{"F1", "命令面板：搜索文件、执行命令"},
+		{"Ctrl+P", "按名称快速打开文件"},
+		{"Ctrl+Shift+F", "跨文件搜索与替换"},
+		{"Ctrl+F5", "运行当前 Go 包"},
+		{"F5", "启动 / 继续 Delve 调试"},
+	}
+	children := make([]layout.FlexChild, 0, len(tips))
+	// The chord column is sized to the widest chord rather than a fixed
+	// width: 78dp used to clip "Ctrl+Shift+F" down to "Ctrl+Shift..".
+	kw := 0
+	for _, tip := range tips {
+		if w := a.keycapSize(gtx, tip.key).X; w > kw {
+			kw = w
+		}
+	}
+	for _, tip := range tips {
+		tip := tip
+		children = append(children, layout.Rigid(func(gtx C) D {
+			hh := gtx.Dp(unit.Dp(34))
+			gtx.Constraints = layout.Exact(image.Pt(gtx.Constraints.Max.X, hh))
+			return layout.Inset{Left: unit.Dp(6)}.Layout(gtx, func(gtx C) D {
+				gtx.Constraints.Min.Y = hh
+				return layout.Flex{Axis: layout.Horizontal, Alignment: layout.Middle}.Layout(gtx,
+					layout.Rigid(func(gtx C) D {
+						gtx.Constraints = layout.Exact(image.Pt(kw, hh))
+						return layout.Flex{Axis: layout.Horizontal, Alignment: layout.Middle}.Layout(gtx,
+							layout.Rigid(func(gtx C) D {
+								return a.keycap(gtx, tip.key)
+							}),
+						)
+					}),
+					layout.Rigid(func(gtx C) D { return D{Size: image.Pt(gtx.Dp(10), 0)} }),
+					layout.Flexed(1, func(gtx C) D {
+						l := a.txt(tip.label, textSmall, a.ui.TextDim, 400)
+						l.MaxLines = 1
+						return l.Layout(gtx)
+					}),
+				)
+			})
+		}))
+	}
+	return layout.Flex{Axis: layout.Vertical}.Layout(gtx, children...)
+}
+
+// welcomeRecentFileRow is one recently opened file in the welcome page.
 // welcomeRecentFileRow is one recently opened file in the welcome page.
 func (a *App) welcomeRecentFileRow(path string) layout.Widget {
 	return func(gtx C) D {
@@ -351,20 +747,38 @@ func (a *App) welcomeRecentFileRow(path string) layout.Widget {
 				p := path
 				a.post(func() { a.openFile(p); a.focusEditor() })
 			}
-			sz := image.Pt(gtx.Constraints.Max.X, gtx.Dp(unit.Dp(32)))
+			hh := gtx.Dp(unit.Dp(42))
+			sz := image.Pt(gtx.Constraints.Max.X, hh)
 			gtx.Constraints = layout.Exact(sz)
 			if clk.Hovered() {
-				fillRRect(gtx, image.Rect(0, 1, sz.X, sz.Y-1), a.ui.Surface3, float32(gtx.Dp(unit.Dp(7))))
+				fillRRect(gtx, image.Rect(0, 1, sz.X, sz.Y-1), a.ui.Hover, float32(gtx.Dp(unit.Dp(10))))
 			}
-			return layout.Inset{Left: unit.Dp(12), Right: unit.Dp(12)}.Layout(gtx, func(gtx C) D {
-				gtx.Constraints.Min.Y = sz.Y
+			return layout.Inset{Left: unit.Dp(6), Right: unit.Dp(8)}.Layout(gtx, func(gtx C) D {
+				gtx.Constraints.Min.Y = hh
 				return layout.Flex{Axis: layout.Horizontal, Alignment: layout.Middle}.Layout(gtx,
-					layout.Rigid(a.txt(filepathBase(path), 11.5, a.ui.TextDim, 500).Layout),
+					layout.Rigid(func(gtx C) D {
+						d := gtx.Dp(unit.Dp(18))
+						gtx.Constraints = layout.Exact(image.Pt(d, d))
+						a.drawFileBadge(gtx, path, image.Pt(d, d), fileIconTint(a.ui, path, true), true)
+						return D{Size: image.Pt(d, d)}
+					}),
 					layout.Rigid(func(gtx C) D { return D{Size: image.Pt(gtx.Dp(10), 0)} }),
+					layout.Rigid(func(gtx C) D {
+						return a.txt(filepathBase(path), textBody, a.ui.Text, 500).Layout(gtx)
+					}),
+					layout.Rigid(func(gtx C) D { return D{Size: image.Pt(gtx.Dp(8), 0)} }),
 					layout.Flexed(1, func(gtx C) D {
-						l := a.txt(filepath.Dir(path), 10, a.ui.TextFaint, 400)
-						l.MaxLines = 1
-						return l.Layout(gtx)
+						return a.txt(filepath.Dir(path), textTiny, a.ui.TextFaint, 400).Layout(gtx)
+					}),
+					layout.Rigid(func(gtx C) D {
+						d := gtx.Dp(unit.Dp(12))
+						gtx.Constraints = layout.Exact(image.Pt(d, d))
+						col := withAlpha(a.ui.TextFaint, 140)
+						if clk.Hovered() {
+							col = a.ui.Accent
+						}
+						a.drawIcon(gtx, icoChevronRight, image.Pt(d, d), col)
+						return D{Size: image.Pt(d, d)}
 					}),
 				)
 			})
@@ -372,99 +786,77 @@ func (a *App) welcomeRecentFileRow(path string) layout.Widget {
 	}
 }
 
-// welcomeWorkspaceActions is the action row shown when a workspace is open but
-// no files are.
-func (a *App) welcomeWorkspaceActions(gtx C) D {
-	name := filepathBase(a.root)
-	actions := []layout.Widget{
-		a.welcomeButton(gtx, "welcome.tree", "打开文件树", "Ctrl+Shift+E", true, func() {
-			a.closeAllOverlays()
-			a.showSidebar = true
-			a.sidebarTab = 0
-			a.treeQuery = ""
-			a.treeInput.SetText("")
-			a.rebuildTreeRows()
-		}),
-		a.welcomeButton(gtx, "welcome.new", "新建文件", "Ctrl+N", false, a.newFile),
-		a.welcomeButton(gtx, "welcome.palette", "命令面板", "F1", false, a.openPalette),
-	}
-	return layout.Flex{Axis: layout.Vertical, Alignment: layout.Middle}.Layout(gtx,
-		layout.Rigid(func(gtx C) D {
-			return layout.Inset{Bottom: unit.Dp(12)}.Layout(gtx,
-				a.txt("工作区 · "+name, 11.5, a.ui.TextFaint, 500).Layout)
-		}),
-		layout.Rigid(func(gtx C) D { return hstack(unit.Dp(10), actions...)(gtx) }),
-	)
-}
-
 // welcomeButton is a CTA pill. The primary action is accent-filled; secondary
 // actions use a surface with a border. Both react to hover and press so the
 // empty state feels alive.
-func (a *App) welcomeButton(gtx C, id, label, hint string, primary bool, fn func()) layout.Widget {
+// welcomeButton is a CTA pill. Primary actions wear the brand gradient with a
+// soft glow; secondary actions use a surface with a hairline border.
+func (a *App) welcomeButton(gtx C, id, label, hint string, icon iconID, primary bool, fn func()) layout.Widget {
 	return func(gtx C) D {
 		clk := a.overlayAction(id)
 		return clickable(gtx, clk, pointer.CursorPointer, func(gtx C) D {
 			if clickedState(clk) {
 				fn()
 			}
-			hh := gtx.Dp(unit.Dp(34))
+			hh := gtx.Dp(unit.Dp(42))
 			labelCol := a.ui.Text
 			hintCol := a.ui.TextFaint
+			iconCol := a.ui.TextDim
 			if primary {
-				labelCol = a.ui.BgDeep
-				hintCol = withAlpha(a.ui.BgDeep, 170)
+				labelCol = a.ui.OnAccent
+				hintCol = withAlpha(a.ui.OnAccent, 185)
+				iconCol = a.ui.OnAccent
 			}
 			macro := op.Record(gtx.Ops)
-			inner := layout.Inset{Left: unit.Dp(14), Right: unit.Dp(14)}.Layout(gtx, func(gtx C) D {
+			inner := layout.Inset{Left: unit.Dp(15), Right: unit.Dp(15)}.Layout(gtx, func(gtx C) D {
 				gtx.Constraints.Min.Y = hh
-				return layout.Flex{Axis: layout.Horizontal, Alignment: layout.Middle}.Layout(gtx,
-					layout.Rigid(a.txt(label, 12, labelCol, 600).Layout),
-					layout.Rigid(func(gtx C) D { return D{Size: image.Pt(gtx.Dp(10), 0)} }),
-					layout.Rigid(a.txt(hint, 10, hintCol, 400).Layout),
-				)
+				gtx.Constraints.Max.Y = hh
+				children := []layout.FlexChild{
+					layout.Rigid(func(gtx C) D {
+						d := gtx.Dp(unit.Dp(15))
+						gtx.Constraints = layout.Exact(image.Pt(d, d))
+						a.drawIcon(gtx, icon, image.Pt(d, d), iconCol)
+						return D{Size: image.Pt(d, d)}
+					}),
+					layout.Rigid(func(gtx C) D { return D{Size: image.Pt(gtx.Dp(9), 0)} }),
+					layout.Rigid(a.txt(label, textBody, labelCol, 600).Layout),
+				}
+				if hint != "" {
+					children = append(children,
+						layout.Rigid(func(gtx C) D { return D{Size: image.Pt(gtx.Dp(10), 0)} }),
+						layout.Rigid(func(gtx C) D {
+							return a.txt(hint, textMicro, hintCol, 500).Layout(gtx)
+						}),
+					)
+				}
+				return layout.Flex{Axis: layout.Horizontal, Alignment: layout.Middle}.Layout(gtx, children...)
 			})
 			call := macro.Stop()
 			sz := image.Pt(inner.Size.X, hh)
 			gtx.Constraints = layout.Exact(sz)
-			bg := a.ui.Surface3
-			border := a.ui.Line
+			radius := float32(gtx.Dp(unit.Dp(12)))
+			bg, border := a.ui.Surface, a.ui.LineSoft
 			if primary {
-				bg = a.ui.Accent
-				border = a.ui.Accent
-			}
-			if clk.Hovered() {
-				if primary {
-					bg = a.ui.Accent2
-				} else {
-					bg = a.ui.Surface2
+				from, to := a.ui.GradFrom, a.ui.GradTo
+				if clk.Hovered() {
+					from, to = a.ui.GradHoverFrom, a.ui.GradHoverTo
 				}
-			}
-			if clk.Pressed() {
-				if primary {
-					bg = withAlpha(a.ui.Accent2, 220)
-				} else {
-					bg = a.ui.Surface2
-					border = a.ui.Accent
+				if clk.Hovered() {
+					fillGlow(gtx, image.Rect(4, 6, sz.X-4, sz.Y-4), radius, a.ui.Accent, 5, 0.45)
 				}
-			}
-			fillRRect(gtx, image.Rect(0, 0, sz.X, sz.Y), bg, float32(gtx.Dp(unit.Dp(9))))
-			strokeRRect(gtx, image.Rect(0, 0, sz.X, sz.Y), border, float32(gtx.Dp(unit.Dp(9))))
-			if dy := (sz.Y - inner.Size.Y) / 2; dy > 0 {
-				off := op.Offset(image.Pt(0, dy)).Push(gtx.Ops)
-				call.Add(gtx.Ops)
-				off.Pop()
+				fillGradientRRect(gtx, image.Rect(0, 0, sz.X, sz.Y), radius, from, to, true)
 			} else {
-				call.Add(gtx.Ops)
+				if clk.Hovered() {
+					bg, border = a.ui.Surface3, a.ui.AccentLine
+				}
+				fillRRect(gtx, image.Rect(0, 0, sz.X, sz.Y), bg, radius)
+				strokeRRect(gtx, image.Rect(0, 0, sz.X, sz.Y), border, radius)
 			}
+			off := op.Offset(image.Pt(0, (sz.Y-inner.Size.Y)/2)).Push(gtx.Ops)
+			call.Add(gtx.Ops)
+			off.Pop()
 			return D{Size: sz}
 		})
-	}
-}
-
-// welcomeList clips and scrolls recent workspaces.
-func (a *App) welcomeList(rows []layout.Widget) layout.Widget {
-	return func(gtx C) D {
-		return layoutList(gtx, &a.recentsList, rows)
 	}
 }
 
@@ -478,30 +870,44 @@ func (a *App) welcomeRecentRow(root string) layout.Widget {
 				// tree while it is still being traversed.
 				a.post(func() { a.openWorkspace(root) })
 			}
-			hh := gtx.Dp(unit.Dp(38))
+			hh := gtx.Dp(unit.Dp(42))
 			sz := image.Pt(gtx.Constraints.Max.X, hh)
 			gtx.Constraints = layout.Exact(sz)
-			bg := color.NRGBA{}
 			if clk.Hovered() {
-				bg = a.ui.Surface2
+				fillRRect(gtx, image.Rect(0, 1, sz.X, sz.Y-1), a.ui.Hover, float32(gtx.Dp(unit.Dp(10))))
 			}
-			if clk.Pressed() {
-				bg = a.ui.Surface3
-			}
-			fillRRect(gtx, image.Rect(0, 0, sz.X, sz.Y), bg, float32(gtx.Dp(unit.Dp(8))))
-			return layout.Inset{Left: unit.Dp(12), Right: unit.Dp(12)}.Layout(gtx, func(gtx C) D {
+			return layout.Inset{Left: unit.Dp(6), Right: unit.Dp(8)}.Layout(gtx, func(gtx C) D {
+				gtx.Constraints.Min.Y = hh
 				return layout.Flex{Axis: layout.Horizontal, Alignment: layout.Middle}.Layout(gtx,
 					layout.Rigid(func(gtx C) D {
-						gtx.Constraints.Max.X = min(gtx.Constraints.Max.X, sz.X*32/100)
-						return a.txt(filepathBase(root), 11.5, a.ui.Text, 500).Layout(gtx)
+						d := gtx.Dp(unit.Dp(30))
+						gtx.Constraints = layout.Exact(image.Pt(d, d))
+						fillRRect(gtx, image.Rect(0, 0, d, d), a.ui.AccentSoft, float32(gtx.Dp(unit.Dp(9))))
+						strokeRRect(gtx, image.Rect(0, 0, d, d), a.ui.AccentLine, float32(gtx.Dp(unit.Dp(9))))
+						id := gtx.Dp(unit.Dp(16))
+						off := op.Offset(image.Pt((d-id)/2, (d-id)/2)).Push(gtx.Ops)
+						a.drawIcon(gtx, icoFolderOpen, image.Pt(id, id), a.ui.Accent)
+						off.Pop()
+						return D{Size: image.Pt(d, d)}
 					}),
-					layout.Rigid(func(gtx C) D { return D{Size: image.Pt(gtx.Dp(12), 0)} }),
+					layout.Rigid(func(gtx C) D { return D{Size: image.Pt(gtx.Dp(11), 0)} }),
+					layout.Rigid(func(gtx C) D {
+						return a.txt(filepathBase(root), textBody, a.ui.Text, 500).Layout(gtx)
+					}),
+					layout.Rigid(func(gtx C) D { return D{Size: image.Pt(gtx.Dp(8), 0)} }),
 					layout.Flexed(1, func(gtx C) D {
-						gtx.Constraints.Max.X = max(0, gtx.Constraints.Max.X-gtx.Dp(unit.Dp(34)))
-						return a.txt(root, 10, a.ui.TextFaint, 400).Layout(gtx)
+						return a.txt(root, textTiny, a.ui.TextFaint, 400).Layout(gtx)
 					}),
-					layout.Rigid(func(gtx C) D { return D{Size: image.Pt(gtx.Dp(10), 0)} }),
-					layout.Rigid(a.txt("打开", 10, a.ui.Accent, 500).Layout),
+					layout.Rigid(func(gtx C) D {
+						d := gtx.Dp(unit.Dp(12))
+						gtx.Constraints = layout.Exact(image.Pt(d, d))
+						col := withAlpha(a.ui.TextFaint, 140)
+						if clk.Hovered() {
+							col = a.ui.Accent
+						}
+						a.drawIcon(gtx, icoChevronRight, image.Pt(d, d), col)
+						return D{Size: image.Pt(d, d)}
+					}),
 				)
 			})
 		})
@@ -903,4 +1309,30 @@ func (a *App) refreshWelcomeLists() {
 		files = append(files, p)
 	}
 	a.welcomeFiles = files
+}
+
+// welcomeShortcutStrip lists the most useful shortcuts as keycaps.
+func (a *App) welcomeShortcutStrip(gtx C) D {
+	all := [][2]string{
+		{"F1", "命令面板"},
+		{"Ctrl+P", "快速打开"},
+		{"Ctrl+Shift+F", "搜索"},
+		{"F5", "调试"},
+	}
+	count := len(all)
+	switch {
+	case gtx.Constraints.Max.X < gtx.Dp(unit.Dp(380)):
+		count = 1
+	case gtx.Constraints.Max.X < gtx.Dp(unit.Dp(560)):
+		count = 2
+	}
+	children := make([]layout.FlexChild, 0, count*2)
+	for i := 0; i < count; i++ {
+		it := all[i]
+		if i > 0 {
+			children = append(children, layout.Rigid(func(gtx C) D { return D{Size: image.Pt(gtx.Dp(16), 0)} }))
+		}
+		children = append(children, layout.Rigid(a.keyHint(gtx, it[0], it[1])))
+	}
+	return layout.Flex{Axis: layout.Horizontal, Alignment: layout.Middle}.Layout(gtx, children...)
 }

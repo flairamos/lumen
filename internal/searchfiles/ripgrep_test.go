@@ -149,7 +149,20 @@ func TestRipgrepLive(t *testing.T) {
 	writeTestFile(t, root, "a.txt", "hello\nneedle here\n")
 	writeTestFile(t, root, "b.txt", "nothing\n")
 
-	res, used, err := searchRipgrep(context.Background(), root, rgPath, "needle", Options{})
+	// A query that matches nothing exits with code 1. That is a successful
+	// search with an empty result, not a failure: reporting it as an error
+	// turned "search for a word that does not exist" into "search failed".
+	res, used, err := searchRipgrep(context.Background(), root, rgPath, "nothing-matches-this", Options{})
+	if err != nil {
+		t.Fatalf("searchRipgrep with no match: %v", err)
+	}
+	if !used {
+		t.Fatal("ripgrep was not used")
+	}
+	if len(res.Hits) != 0 {
+		t.Fatalf("hits = %d, want 0", len(res.Hits))
+	}
+	res, used, err = searchRipgrep(context.Background(), root, rgPath, "needle", Options{})
 	if err != nil {
 		t.Fatalf("searchRipgrep: %v", err)
 	}

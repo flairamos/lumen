@@ -74,8 +74,8 @@ Windows SmartScreen 可能提示“未知发布者”，这是因为本版本未
 ## SHA-256
 
 ```text
-3bbf931e34d14fdf9bafa1befef892280e8b87eb59ada4f47c33d5cd533123cc  Lumen-1.1.0-windows-amd64.zip
-cc675a69b4106fd5092e7ae58109b2363049636e680d6452e043f0310319769c  Lumen.exe
+10f100a0ce0c1daae74c4c479d61916e42ce900c94229ddae3ba6f411544ef5d  Lumen-1.1.0-windows-amd64.zip
+72582c9852d68d4e76cd7d5202d0f708a3e21d8e2e0c4c47a852430a12c4caca  Lumen.exe
 ```
 
 ## 反馈

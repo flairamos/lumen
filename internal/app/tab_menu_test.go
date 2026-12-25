@@ -17,7 +17,7 @@ func TestTabMenuEntriesAndCloseRight(t *testing.T) {
 		}
 		a.openFile(paths[i])
 	}
-	a.tabMenuPath = paths[0]
+	a.tabMenuIdx = 0
 	entries := a.tabMenuEntries()
 	labels := ""
 	for _, e := range entries {
@@ -26,7 +26,7 @@ func TestTabMenuEntriesAndCloseRight(t *testing.T) {
 	if !containsAll(labels, "关闭", "关闭其他", "关闭右侧", "复制路径") {
 		t.Fatalf("tab menu = %q", labels)
 	}
-	a.closeTabsRight(paths[0])
+	a.closeTabsRight(0)
 	if len(a.tabs) != 1 || a.tabs[0].Path != paths[0] {
 		t.Fatalf("close right left tabs: %v", len(a.tabs))
 	}
@@ -41,9 +41,9 @@ func TestTabBarMenuLayoutSmoke(t *testing.T) {
 	}
 	a.openFile(path)
 	a.tabMenu = true
-	a.tabMenuPath = path
+	a.tabMenuIdx = 0
 	gtx := headlessContext(900, 200)
-	if d := a.tabBar(gtx); d.Size.X <= 0 || d.Size.Y != 35 {
-		t.Fatalf("tab bar size = %v, want fixed 35dp height", d.Size)
+	if d := a.tabBar(gtx); d.Size.X <= 0 || d.Size.Y != gtx.Dp(tabBarHeight) {
+		t.Fatalf("tab bar size = %v, want fixed %v height", d.Size, tabBarHeight)
 	}
 }

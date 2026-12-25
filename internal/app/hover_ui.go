@@ -89,7 +89,7 @@ func (a *App) hoverOverlayView(gtx C) D {
 	measure := gtx
 	measure.Constraints = layout.Constraints{Max: image.Pt(textW, 1<<20)}
 	macro := op.Record(gtx.Ops)
-	label := material.Label(a.th, unit.Sp(11.5), text)
+	label := material.Label(a.th, unit.Sp(12), text)
 	label.Font = monoFont()
 	label.Color = a.ui.TextDim
 	label.MaxLines = 0
@@ -109,19 +109,34 @@ func (a *App) hoverOverlayView(gtx C) D {
 	gtx.Constraints = layout.Exact(gtx.Constraints.Max)
 	return offset(gtx, image.Pt(x, y), func(gtx C) D {
 		gtx.Constraints = layout.Exact(image.Pt(w, h))
-		fillRRect(gtx, image.Rect(0, 0, w, h), a.ui.Surface2, float32(gtx.Dp(unit.Dp(12))))
-		strokeRRect(gtx, image.Rect(0, 0, w, h), a.ui.Line, float32(gtx.Dp(unit.Dp(12))))
-		layout.Inset{Left: unit.Dp(14), Right: unit.Dp(10), Top: unit.Dp(7), Bottom: unit.Dp(5)}.Layout(gtx, func(gtx C) D {
-			gtx.Constraints.Min.X = w - gtx.Dp(unit.Dp(24))
+		a.island(gtx, image.Rect(0, 0, w, h), float32(gtx.Dp(radiusLg)), a.ui.SurfaceHi, a.ui.Line, true)
+		// The title band must be constrained to headerH. Without it the row
+		// inherits the whole card height and Flex{Middle} centres the title
+		// across the card, which drew "文档提示" on top of the first
+		// documentation line.
+		headerGtx := gtx
+		headerGtx.Constraints = layout.Exact(image.Pt(w, headerH))
+		layout.Inset{Left: unit.Dp(16), Right: unit.Dp(10)}.Layout(headerGtx, func(gtx C) D {
+			gtx.Constraints.Min.X = w - gtx.Dp(unit.Dp(26))
 			return layout.Flex{Axis: layout.Horizontal, Alignment: layout.Middle}.Layout(gtx,
-				layout.Rigid(a.txt("悬停", 11, a.ui.TextFaint, 600).Layout),
+				layout.Rigid(func(gtx C) D {
+					d := gtx.Dp(unit.Dp(13))
+					gtx.Constraints = layout.Exact(image.Pt(d, d))
+					a.drawIcon(gtx, icoInfo, image.Pt(d, d), a.ui.Accent)
+					return D{Size: image.Pt(d, d)}
+				}),
+				layout.Rigid(func(gtx C) D { return D{Size: image.Pt(gtx.Dp(7), 0)} }),
+				layout.Rigid(a.txt("文档提示", textTiny, a.ui.TextFaint, 600).Layout),
 				layout.Flexed(1, flexFill),
 				layout.Rigid(func(gtx C) D {
 					return a.iconButton(gtx, &a.clkHoverClose, "×", 13, a.ui.TextFaint, func() { a.showHover = false })
 				}),
 			)
 		})
-		a.hline(gtx, a.ui.LineSoft)
+		func() {
+			defer op.Offset(image.Pt(0, headerH-1)).Push(gtx.Ops).Pop()
+			a.hline(gtx, a.ui.LineSoft)
+		}()
 		// Replay the measured text clipped to the visible area: long docs are
 		// cut at the card edge instead of overflowing it.
 		textTop := headerH + gtx.Dp(unit.Dp(10))

@@ -35,8 +35,20 @@ func spansToTokens(src string, spans []tokenSpan) []syntax.Token {
 	if len(spans) == 0 {
 		return nil
 	}
-	table := runeIndexTable(src)
 	out := make([]syntax.Token, 0, len(spans))
+	if isASCII(src) {
+		// Byte offsets equal rune offsets: skip the byte→rune index table.
+		for _, s := range spans {
+			if s.start < 0 || s.end > len(src) || s.start >= s.end {
+				continue
+			}
+			out = append(out, syntax.Token{
+				Start: s.start, End: s.end, Scope: syntax.StyleScope(s.scope),
+			})
+		}
+		return out
+	}
+	table := runeIndexTable(src)
 	for _, s := range spans {
 		if s.start < 0 || s.end > len(src) || s.start >= s.end {
 			continue

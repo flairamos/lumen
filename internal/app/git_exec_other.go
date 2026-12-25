@@ -3,32 +3,49 @@
 package app
 
 import (
-	"errors"
+	"bytes"
+	"context"
+	"os/exec"
+	"strings"
 	"time"
 )
 
-var errGitUnsupported = errors.New("Git is only supported on Windows builds")
-
-func runGit(root string, args ...string) (string, error) {
-	return "", errGitUnsupported
+func execGit(timeout time.Duration, full []string) (string, error) {
+	return execGitStdin(timeout, full, "")
 }
 
-func runGitTimeout(root string, timeout time.Duration, args ...string) (string, error) {
-	return "", errGitUnsupported
-}
-
-func loadGitBranches(root string) (local, remote []gitBranch) {
-	return nil, nil
-}
-
-func loadGitStatus(root string) (repo bool, repoRoot, branch string, ahead, behind int, changes []gitChange, errText string) {
-	return false, "", "", 0, 0, nil, "Git is only supported on Windows builds"
-}
-
-func loadGitDiff(root string, paths []string, staged bool) (string, error) {
-	return "", nil
-}
-
-func gitPathTracked(root, rel string) bool {
-	return false
+// execGitStdin runs git on non-Windows platforms. Lumen's release target is
+// Windows, but the portable core keeps a real git execution path so the git
+// tests run on CI's Linux job instead of hitting a stub.
+func execGitStdin(timeout time.Duration, full []string, stdin string) (string, error) {
+	ctx, cancel := context.WithTimeout(context.Background(), timeout)
+	defer cancel()
+	cmd := exec.CommandContext(ctx, "git", full...)
+	cmd.WaitDelay = gitWaitDelay
+	cmd.Env = gitEnv()
+	if stdin != "" {
+		cmd.Stdin = strings.NewReader(stdin)
+	}
+	var stdout, stderr bytes.Buffer
+	cmd.Stdout = &stdout
+	cmd.Stderr = &stderr
+	wait, err := startProcess(ctx, cmd)
+	if err == nil {
+		err = wait()
+	}
+	if err != nil {
+		msg := strings.TrimSpace(stderr.String())
+		if ctx.Err() == context.DeadlineExceeded {
+			if msg == "" {
+				msg = "git 命令超时"
+			} else {
+				msg = "git 命令超时: " + msg
+			}
+		}
+		if msg == "" {
+			msg = err.Error()
+		}
+		return stdout.String(), &gitExecError{msg: msg, err: err}
+	}
+	return stdout.String(), nil
 }

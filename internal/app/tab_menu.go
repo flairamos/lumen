@@ -11,7 +11,8 @@ import (
 
 // tabBarSecondary maps a right-click on the tab strip to the tab under the
 // pointer. The hit rectangles are recorded while the virtualized strip lays out
-// its visible tabs, so the mapping respects horizontal scrolling.
+// its visible tabs (keyed by tab index, so two tabs opened from the same file
+// never overwrite each other), so the mapping respects horizontal scrolling.
 func (a *App) tabBarSecondary(gtx C, size image.Point) {
 	if a.renderingGroup != a.activeGroup {
 		return
@@ -41,20 +42,23 @@ func (a *App) tabBarSecondary(gtx C, size image.Point) {
 		if !pe.Buttons.Contain(pointer.ButtonSecondary) {
 			continue
 		}
-		path := ""
-		for p, r := range a.tabHits {
+		idx := -1
+		for i, r := range a.tabHits {
 			if pe.Position.X >= float32(r.Min.X) && pe.Position.X <= float32(r.Max.X) {
-				path = p
+				idx = i
 				break
 			}
 		}
-		if path == "" {
+		if idx < 0 || idx >= len(a.tabs) {
 			continue
 		}
 		a.tabMenu = true
 		a.gitMenu = false
 		a.gitBranchMenu = false
-		a.tabMenuPath = path
+		a.gitHeaderMenu = false
+		a.gitHunkMenu = false
+		a.gitStashMenu = false
+		a.tabMenuIdx = idx
 		a.tabMenuX = int(pe.Position.X) + gtx.Dp(unit.Dp(12))
 		a.tabMenuY = gtx.Dp(unit.Dp(34))
 		return
@@ -62,28 +66,27 @@ func (a *App) tabBarSecondary(gtx C, size image.Point) {
 }
 
 func (a *App) tabMenuEntries() []contextMenuEntry {
-	path := a.tabMenuPath
-	if path == "" {
+	idx := a.tabMenuIdx
+	if idx < 0 || idx >= len(a.tabs) {
 		return nil
 	}
+	tab := a.tabs[idx]
 	return []contextMenuEntry{
 		{id: "tab.menu.close", label: "关闭", run: func() {
 			a.tabMenu = false
-			if tab, _, i := a.findTab(path); tab != nil && i >= 0 {
-				a.closeTab(i)
-			}
+			a.closeTab(idx)
 		}},
 		{id: "tab.menu.closeOthers", label: "关闭其他", run: func() {
 			a.tabMenu = false
-			a.closeOtherTabs(path)
+			a.closeOtherTabs(idx)
 		}},
 		{id: "tab.menu.closeRight", label: "关闭右侧", run: func() {
 			a.tabMenu = false
-			a.closeTabsRight(path)
+			a.closeTabsRight(idx)
 		}},
 		{id: "tab.menu.copyPath", label: "复制路径", run: func() {
 			a.tabMenu = false
-			a.clipboardText = path
+			a.clipboardText = tab.Path
 			a.status = "已复制路径"
 		}},
 	}
@@ -102,9 +105,9 @@ func (a *App) tabMenuView(gtx C) D {
 	return a.contextMenuView(g, a.tabMenuEntries(), a.tabMenuX, a.tabMenuY)
 }
 
-func (a *App) closeOtherTabs(keepPath string) {
+func (a *App) closeOtherTabs(keepIdx int) {
 	for i := len(a.tabs) - 1; i >= 0; i-- {
-		if a.tabs[i].Path == keepPath {
+		if i == keepIdx {
 			continue
 		}
 		if a.tabs[i].Dirty {
@@ -115,15 +118,8 @@ func (a *App) closeOtherTabs(keepPath string) {
 	}
 }
 
-func (a *App) closeTabsRight(path string) {
-	idx := -1
-	for i, tab := range a.tabs {
-		if tab.Path == path {
-			idx = i
-			break
-		}
-	}
-	if idx < 0 {
+func (a *App) closeTabsRight(idx int) {
+	if idx < 0 || idx >= len(a.tabs) {
 		return
 	}
 	for i := len(a.tabs) - 1; i > idx; i-- {

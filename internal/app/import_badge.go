@@ -109,7 +109,7 @@ func (a *App) importClickLayer(gtx C, tab *Tab) D {
 		return D{}
 	}
 	if tab.importClickTags == nil {
-		tab.importClickTags = make(map[int]*struct{})
+		tab.importClickTags = make(map[int]*eventTag)
 	}
 	targets := make([]missingSelector, 0, len(tab.importTargets))
 	for _, target := range tab.importTargets {
@@ -119,7 +119,7 @@ func (a *App) importClickLayer(gtx C, tab *Tab) D {
 		}
 		tag := tab.importClickTags[target.End]
 		if tag == nil {
-			tag = &struct{}{}
+			tag = new(eventTag)
 			tab.importClickTags[target.End] = tag
 		}
 		targets = append(targets, target)

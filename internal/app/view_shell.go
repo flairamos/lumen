@@ -4,6 +4,7 @@ import (
 	"image"
 	"image/color"
 
+	"gioui.org/font"
 	"gioui.org/gesture"
 	"gioui.org/io/pointer"
 	"gioui.org/layout"
@@ -14,115 +15,221 @@ import (
 	"gioui.org/widget"
 )
 
-// header is the 52dp light axis: brand + workspace (left), centered beam, chips.
+// header is the floating title bar: brand tile + workspace pill on the left,
+// a centered command bar, then quick toggles and window controls. It sits
+// directly on the canvas gradient (the islands start below it) so the top of
+// the window reads as one calm band instead of three stacked toolbars.
 func (a *App) header(gtx C) D {
 	ww := gtx.Constraints.Max.X
-	h := gtx.Dp(unit.Dp(44))
+	h := gtx.Dp(headerHeight)
 	gtx.Constraints = layout.Exact(image.Pt(ww, h))
-	fillMax(gtx, a.ui.Surface)
-	paint.FillShape(gtx.Ops, a.ui.Line, clip.Rect{Min: image.Pt(0, h-1), Max: image.Pt(ww, h)}.Op())
+	mode := a.mode(gtx)
 
-	beamW := min(gtx.Dp(unit.Dp(420)), ww*42/100)
-	return layout.Flex{Axis: layout.Horizontal, Alignment: layout.Middle}.Layout(gtx,
-		layout.Flexed(1, func(gtx C) D {
-			return layout.Inset{Left: unit.Dp(12)}.Layout(gtx, func(gtx C) D {
-				return layout.Flex{Axis: layout.Horizontal, Alignment: layout.Middle}.Layout(gtx,
-					layout.Rigid(a.brandButton),
-					layout.Flexed(1, a.dragArea),
-				)
-			})
-		}),
-		layout.Rigid(func(gtx C) D {
-			gtx.Constraints = layout.Exact(image.Pt(beamW, h))
-			return layout.Stack{Alignment: layout.Center}.Layout(gtx,
-				layout.Stacked(func(gtx C) D { return a.beam(gtx) }),
+	left := func(gtx C) D {
+		return layout.Inset{Left: unit.Dp(12), Right: unit.Dp(8)}.Layout(gtx, func(gtx C) D {
+			return layout.Flex{Axis: layout.Horizontal, Alignment: layout.Middle}.Layout(gtx,
+				layout.Rigid(a.brandButton),
+				layout.Rigid(func(gtx C) D {
+					if a.root == "" || !mode.Wide {
+						return D{}
+					}
+					return layout.Inset{Left: unit.Dp(10)}.Layout(gtx, a.workspaceChip)
+				}),
+				layout.Rigid(func(gtx C) D { return D{Size: image.Pt(gtx.Dp(6), 0)} }),
+				layout.Flexed(1, a.dragArea),
 			)
-		}),
-		layout.Flexed(1, func(gtx C) D {
-			return layout.Inset{Right: unit.Dp(2)}.Layout(gtx, func(gtx C) D {
-				children := []layout.FlexChild{
-					layout.Flexed(1, flexFill),
-					layout.Rigid(func(gtx C) D {
-						return a.iconChip(gtx, &a.clkTreeToggle, a.drawTreeIcon, func() {
-							a.showSidebar = !a.showSidebar
-						}, a.ui.TextFaint)
-					}),
-					layout.Rigid(func(gtx C) D { return D{Size: image.Pt(gtx.Dp(4), 0)} }),
-					layout.Rigid(func(gtx C) D {
-						return a.iconChip(gtx, &a.clkPanelToggle, a.drawPanelIcon, func() {
-							a.showDrawer = !a.showDrawer
-						}, a.ui.TextFaint)
-					}),
-				}
+		})
+	}
+
+	right := func(gtx C, fill bool) D {
+		return layout.Inset{Right: unit.Dp(6)}.Layout(gtx, func(gtx C) D {
+			var children []layout.FlexChild
+			if fill {
+				children = append(children, layout.Flexed(1, flexFill))
+			}
+			if mode.Compact {
 				children = append(children,
 					layout.Rigid(func(gtx C) D {
-						// Thin divider between app actions and window controls.
-						pad := gtx.Dp(unit.Dp(10))
-						w := max(1, gtx.Dp(unit.Dp(1)))
-						h := gtx.Dp(unit.Dp(22))
-						gtx.Constraints = layout.Exact(image.Pt(pad+w, h))
-						x := pad
-						paint.FillShape(gtx.Ops, a.ui.LineSoft, clip.Rect{Min: image.Pt(x, 0), Max: image.Pt(x+w, h)}.Op())
-						return D{Size: image.Pt(pad+w, h)}
+						return a.iconChip(gtx, &a.clkBeam, a.iconFunc(icoSearch), func() {
+							a.openPalette()
+						}, a.ui.TextFaint)
 					}),
-					layout.Rigid(a.windowMinButton),
-					layout.Rigid(a.windowMaxButton),
-					layout.Rigid(a.windowCloseButton),
 				)
-				return layout.Flex{Axis: layout.Horizontal, Alignment: layout.Middle}.Layout(gtx, children...)
-			})
-		}),
+			}
+			treeCol := a.ui.TextFaint
+			if a.showSidebar {
+				treeCol = a.ui.Accent
+			}
+			panelCol := a.ui.TextFaint
+			if a.showDrawer {
+				panelCol = a.ui.Accent
+			}
+			children = append(children,
+				layout.Rigid(func(gtx C) D {
+					return a.iconChip(gtx, &a.clkTreeToggle, a.iconFunc(icoPanelLeft), func() {
+						a.showSidebar = !a.showSidebar
+					}, treeCol)
+				}),
+				layout.Rigid(func(gtx C) D { return D{Size: image.Pt(gtx.Dp(4), 0)} }),
+				layout.Rigid(func(gtx C) D {
+					return a.iconChip(gtx, &a.clkPanelToggle, a.iconFunc(icoPanelBottom), func() {
+						a.showDrawer = !a.showDrawer
+					}, panelCol)
+				}),
+				layout.Rigid(func(gtx C) D {
+					pad := gtx.Dp(unit.Dp(8))
+					wt := max(1, gtx.Dp(unit.Dp(1)))
+					hh := gtx.Dp(unit.Dp(20))
+					gtx.Constraints = layout.Exact(image.Pt(pad+wt, hh))
+					paint.FillShape(gtx.Ops, a.ui.LineSoft, clip.Rect{Min: image.Pt(pad/2, 0), Max: image.Pt(pad/2+wt, hh)}.Op())
+					return D{Size: image.Pt(pad+wt, hh)}
+				}),
+				layout.Rigid(a.windowMinButton),
+				layout.Rigid(a.windowMaxButton),
+				layout.Rigid(a.windowCloseButton),
+			)
+			return layout.Flex{Axis: layout.Horizontal, Alignment: layout.Middle}.Layout(gtx, children...)
+		})
+	}
+
+	if mode.Compact {
+		return layout.Flex{Axis: layout.Horizontal, Alignment: layout.Middle}.Layout(gtx,
+			layout.Flexed(1, left),
+			layout.Rigid(func(gtx C) D { return right(gtx, false) }),
+		)
+	}
+	beamW := min(gtx.Dp(unit.Dp(440)), ww*36/100)
+	center := func(gtx C) D {
+		if beamW < gtx.Dp(unit.Dp(260)) {
+			return D{}
+		}
+		gtx.Constraints = layout.Exact(image.Pt(beamW, h))
+		return layout.Stack{Alignment: layout.Center}.Layout(gtx,
+			layout.Stacked(func(gtx C) D { return a.beam(gtx) }),
+		)
+	}
+	return layout.Flex{Axis: layout.Horizontal, Alignment: layout.Middle}.Layout(gtx,
+		layout.Flexed(1, left),
+		layout.Rigid(center),
+		layout.Flexed(1, func(gtx C) D { return right(gtx, true) }),
 	)
 }
 
+// workspaceChip shows the current workspace as a pill next to the brand and
+// opens the app/workspace menu.
+func (a *App) workspaceChip(gtx C) D {
+	clk := a.overlayAction("header.workspace")
+	return clickable(gtx, clk, pointer.CursorPointer, func(gtx C) D {
+		if clickedState(clk) {
+			a.showLogoMenu = !a.showLogoMenu
+		}
+		hh := gtx.Dp(unit.Dp(30))
+		maxW := gtx.Dp(unit.Dp(210))
+		measure := gtx
+		measure.Constraints = layout.Constraints{Max: image.Pt(maxW, hh)}
+		macro := op.Record(gtx.Ops)
+		inner := layout.Inset{Left: unit.Dp(10), Right: unit.Dp(8)}.Layout(measure, func(gtx C) D {
+			gtx.Constraints.Min.Y = hh
+			gtx.Constraints.Max.Y = hh
+			return layout.Flex{Axis: layout.Horizontal, Alignment: layout.Middle}.Layout(gtx,
+				layout.Rigid(func(gtx C) D {
+					d := gtx.Dp(unit.Dp(14))
+					gtx.Constraints = layout.Exact(image.Pt(d, d))
+					a.drawIcon(gtx, icoFolderOpen, image.Pt(d, d), a.ui.Accent)
+					return D{Size: image.Pt(d, d)}
+				}),
+				layout.Rigid(func(gtx C) D { return D{Size: image.Pt(gtx.Dp(6), 0)} }),
+				layout.Rigid(func(gtx C) D {
+					name := filepathBase(a.root)
+					if name == "" {
+						name = a.root
+					}
+					return a.txt(name, textBody, a.ui.Text, 500).Layout(gtx)
+				}),
+				layout.Rigid(func(gtx C) D { return D{Size: image.Pt(gtx.Dp(4), 0)} }),
+				layout.Rigid(func(gtx C) D {
+					d := gtx.Dp(unit.Dp(10))
+					gtx.Constraints = layout.Exact(image.Pt(d, d))
+					a.drawIcon(gtx, icoChevronDown, image.Pt(d, d), a.ui.TextFaint)
+					return D{Size: image.Pt(d, d)}
+				}),
+			)
+		})
+		call := macro.Stop()
+		sz := image.Pt(min(inner.Size.X, maxW), hh)
+		gtx.Constraints = layout.Exact(sz)
+		bg, border := a.ui.Surface, a.ui.LineSoft
+		if clk.Hovered() {
+			bg, border = a.ui.Surface2, a.ui.AccentLine
+		}
+		fillRRect(gtx, image.Rect(0, 0, sz.X, sz.Y), bg, float32(sz.Y)/2)
+		strokeRRect(gtx, image.Rect(0, 0, sz.X, sz.Y), border, float32(sz.Y)/2)
+		defer clip.Rect{Max: sz}.Push(gtx.Ops).Pop()
+		off := op.Offset(image.Pt(0, (sz.Y-inner.Size.Y)/2)).Push(gtx.Ops)
+		call.Add(gtx.Ops)
+		off.Pop()
+		return D{Size: sz}
+	})
+}
+
+// brandButton is the gradient-ringed Gopher tile that opens the app menu.
 func (a *App) brandButton(gtx C) D {
 	return clickable(gtx, &a.clkBrand, pointer.CursorPointer, func(gtx C) D {
 		if clickedState(&a.clkBrand) {
 			a.showLogoMenu = !a.showLogoMenu
 		}
-		sz := gtx.Dp(unit.Dp(32))
+		sz := gtx.Dp(unit.Dp(36))
 		gtx.Constraints = layout.Exact(image.Pt(sz, sz))
+		rect := image.Rect(0, 0, sz, sz)
+		bg := a.ui.Surface
 		if a.clkBrand.Hovered() {
-			fillRRect(gtx, image.Rect(0, 0, sz, sz), a.ui.AccentSoft, float32(gtx.Dp(unit.Dp(10))))
+			bg = a.ui.Surface2
 		}
-		return layout.Center.Layout(gtx, func(gtx C) D {
-			d := gtx.Dp(unit.Dp(21))
-			gtx.Constraints = layout.Exact(image.Pt(d, d))
-			a.drawLogomark(gtx, image.Pt(d, d))
-			return D{Size: image.Pt(d, d)}
-		})
+		fillGradientRRect(gtx, rect, float32(gtx.Dp(unit.Dp(11))), a.ui.GradFrom, a.ui.GradTo, true)
+		fillRRect(gtx, rect.Inset(1), bg, float32(gtx.Dp(unit.Dp(10))))
+		d := gtx.Dp(unit.Dp(23))
+		off := op.Offset(image.Pt((sz-d)/2, (sz-d)/2)).Push(gtx.Ops)
+		a.drawLogomark(gtx, image.Pt(d, d))
+		off.Pop()
+		return D{Size: image.Pt(sz, sz)}
 	})
 }
 
+// beam is the centered command-palette launcher.
 func (a *App) beam(gtx C) D {
 	return clickable(gtx, &a.clkBeam, pointer.CursorPointer, func(gtx C) D {
 		if clickedState(&a.clkBeam) {
 			a.openPalette()
 		}
 		bw := gtx.Constraints.Max.X
-		bh := gtx.Dp(unit.Dp(28))
-		fillRRect(gtx, image.Rect(0, 0, bw, bh), a.ui.Surface2, float32(bh)/2)
-		strokeRRect(gtx, image.Rect(0, 0, bw, bh), a.ui.Line, float32(bh)/2)
-		layout.Inset{Left: unit.Dp(11), Right: unit.Dp(7)}.Layout(gtx, func(gtx C) D {
+		bh := gtx.Dp(unit.Dp(32))
+		bg, border := a.ui.Surface, a.ui.LineSoft
+		iconCol, hintCol := a.ui.TextFaint, a.ui.TextFaint
+		if a.clkBeam.Hovered() {
+			bg, border = a.ui.Surface2, a.ui.AccentLine
+			iconCol, hintCol = a.ui.Accent, a.ui.TextDim
+		}
+		fillRRect(gtx, image.Rect(0, 0, bw, bh), bg, float32(bh)/2)
+		strokeRRect(gtx, image.Rect(0, 0, bw, bh), border, float32(bh)/2)
+		layout.Inset{Left: unit.Dp(13), Right: unit.Dp(5)}.Layout(gtx, func(gtx C) D {
 			gtx.Constraints.Min.Y, gtx.Constraints.Max.Y = bh, bh
 			return layout.Flex{Axis: layout.Horizontal, Alignment: layout.Middle}.Layout(gtx,
 				layout.Rigid(func(gtx C) D {
-					d := gtx.Dp(unit.Dp(13))
+					d := gtx.Dp(unit.Dp(14))
 					gtx.Constraints = layout.Exact(image.Pt(d, d))
-					a.drawSearchIcon(gtx, image.Pt(d, d), a.ui.TextFaint)
+					a.drawIcon(gtx, icoSearch, image.Pt(d, d), iconCol)
 					return D{Size: image.Pt(d, d)}
 				}),
-				layout.Rigid(func(gtx C) D { return D{Size: image.Pt(gtx.Dp(8), 0)} }),
+				layout.Rigid(func(gtx C) D { return D{Size: image.Pt(gtx.Dp(9), 0)} }),
 				layout.Flexed(1, func(gtx C) D {
-					l := a.txt("搜索文件、命令或跳转…", 12, a.ui.TextFaint, 400)
-					l.MaxLines = 1
-					return l.Layout(gtx)
+					return a.txt("搜索文件、命令或跳转…", textSmall, hintCol, 400).Layout(gtx)
 				}),
 				layout.Rigid(func(gtx C) D {
-					w, hh := gtx.Dp(unit.Dp(24)), gtx.Dp(unit.Dp(18))
+					w, hh := gtx.Dp(unit.Dp(30)), gtx.Dp(unit.Dp(20))
 					gtx.Constraints = layout.Exact(image.Pt(w, hh))
-					fillRRect(gtx, image.Rect(0, 0, w, hh), a.ui.Surface, float32(gtx.Dp(unit.Dp(5))))
-					return layout.Center.Layout(gtx, a.txt("F1", 10, a.ui.TextFaint, 500).Layout)
+					fillRRect(gtx, image.Rect(0, 0, w, hh), a.ui.Surface2, float32(gtx.Dp(unit.Dp(6))))
+					strokeRRect(gtx, image.Rect(0, 0, w, hh), a.ui.LineSoft, float32(gtx.Dp(unit.Dp(6))))
+					return layout.Center.Layout(gtx, a.txt("F1", textMicro, a.ui.TextFaint, 600).Layout)
 				}),
 			)
 		})
@@ -130,16 +237,14 @@ func (a *App) beam(gtx C) D {
 	})
 }
 
-// tabBar is the 38dp pill row. Tabs scroll horizontally when they no longer
-// fit; the previous Row of Rigid children simply overflowed the window and
-// pushed every later tab (and the drag area) off-screen.
+// tabBar is the tab strip at the top of the editor island. Tabs are rounded
+// pills; the active one is lifted onto Surface2 with a gradient underline.
 func (a *App) tabBar(gtx C) D {
 	ww := gtx.Constraints.Max.X
-	h := gtx.Dp(unit.Dp(35))
+	h := gtx.Dp(tabBarHeight)
 	gtx.Constraints = layout.Exact(image.Pt(ww, h))
-	fillMax(gtx, a.ui.Surface)
-	paint.FillShape(gtx.Ops, a.ui.LineSoft, clip.Rect{Min: image.Pt(0, h-1), Max: image.Pt(ww, h)}.Op())
-	layout.Inset{Left: unit.Dp(12), Right: unit.Dp(12)}.Layout(gtx, func(gtx C) D {
+	fillMax(gtx, a.ui.Bg)
+	layout.Inset{Left: unit.Dp(8), Right: unit.Dp(6)}.Layout(gtx, func(gtx C) D {
 		gtx.Constraints.Min.Y = h
 		return layout.Stack{Alignment: layout.NW}.Layout(gtx,
 			layout.Stacked(func(gtx C) D {
@@ -152,23 +257,30 @@ func (a *App) tabBar(gtx C) D {
 						list := a.currentTabList()
 						activeGroup := a.renderingGroup == a.activeGroup
 						if activeGroup {
-							a.tabHits = make(map[string]image.Rectangle, len(a.tabs))
+							if a.tabHits == nil {
+								a.tabHits = make(map[int]image.Rectangle, len(a.tabs))
+							} else {
+								clear(a.tabHits)
+							}
 						}
 						cursorX := -list.Position.Offset
 						return list.Layout(gtx, len(a.tabs), func(gtx C, i int) D {
 							if i < 0 || i >= len(a.tabs) {
 								return D{}
 							}
-							d := layout.Inset{Right: unit.Dp(6)}.Layout(gtx, func(gtx C) D {
+							d := layout.Inset{Right: unit.Dp(4)}.Layout(gtx, func(gtx C) D {
 								return a.tabPill(gtx, i, a.tabs[i], i == a.active && a.renderingGroup == a.activeGroup)
 							})
 							if activeGroup {
-								a.tabHits[a.tabs[i].Path] = image.Rect(cursorX, 0, cursorX+d.Size.X, h)
+								// Keyed by tab index, not path: two tabs opened from
+								// the same file must not overwrite each other's hit.
+								a.tabHits[i] = image.Rect(cursorX, 0, cursorX+d.Size.X, h)
 							}
-							cursorX += d.Size.X + gtx.Dp(unit.Dp(6))
+							cursorX += d.Size.X + gtx.Dp(unit.Dp(4))
 							return d
 						})
 					}),
+					layout.Rigid(func(gtx C) D { return a.tabNewButton(gtx) }),
 				)
 			}),
 			layout.Stacked(func(gtx C) D {
@@ -180,6 +292,37 @@ func (a *App) tabBar(gtx C) D {
 	return D{Size: image.Pt(ww, h)}
 }
 
+// tabNewButton is the "+" action at the right end of the tab strip.
+func (a *App) tabNewButton(gtx C) D {
+	if a.root == "" && len(a.tabs) == 0 {
+		return D{Size: image.Pt(gtx.Dp(unit.Dp(4)), 0)}
+	}
+	clk := a.overlayAction("tab.new")
+	return layout.Inset{Left: unit.Dp(4)}.Layout(gtx, func(gtx C) D {
+		return clickable(gtx, clk, pointer.CursorPointer, func(gtx C) D {
+			if clickedState(clk) {
+				a.post(func() { a.newFile() })
+			}
+			sz := image.Pt(gtx.Dp(unit.Dp(28)), gtx.Dp(unit.Dp(28)))
+			gtx.Constraints = layout.Exact(sz)
+			bg := color.NRGBA{}
+			if clk.Hovered() {
+				bg = a.ui.Hover
+			}
+			fillRRect(gtx, image.Rect(0, 0, sz.X, sz.Y), bg, float32(gtx.Dp(unit.Dp(8))))
+			col := a.ui.TextFaint
+			if clk.Hovered() {
+				col = a.ui.Text
+			}
+			d := gtx.Dp(unit.Dp(14))
+			off := op.Offset(image.Pt((sz.X-d)/2, (sz.Y-d)/2)).Push(gtx.Ops)
+			a.drawIcon(gtx, icoPlus, image.Pt(d, d), col)
+			off.Pop()
+			return D{Size: sz}
+		})
+	})
+}
+
 func (a *App) tabPill(gtx C, idx int, tab *Tab, active bool) D {
 	openClk, closeClk := a.ensureTabMaps(tab)
 	drag := a.tabDragFor(tab.Path)
@@ -187,26 +330,48 @@ func (a *App) tabPill(gtx C, idx int, tab *Tab, active bool) D {
 	return clickable(gtx, openClk, pointer.CursorPointer, func(gtx C) D {
 		closed := false
 		macro := op.Record(gtx.Ops)
-		inner := layout.Inset{Left: unit.Dp(11), Right: unit.Dp(6)}.Layout(gtx, func(gtx C) D {
+		inner := layout.Inset{Left: unit.Dp(8), Right: unit.Dp(4)}.Layout(gtx, func(gtx C) D {
 			return layout.Flex{Axis: layout.Horizontal, Alignment: layout.Middle}.Layout(gtx,
-				// Reserve a stable slot for the dirty dot so the label does not
-				// shift sideways when a tab becomes dirty. The dot is painted
-				// afterwards, centered on the pill instead of participating in
-				// the text baseline layout.
 				layout.Rigid(func(gtx C) D {
-					return D{Size: image.Pt(gtx.Dp(unit.Dp(12)), 0)}
+					d := gtx.Dp(unit.Dp(15))
+					gtx.Constraints = layout.Exact(image.Pt(d, d))
+					a.drawTreeFileIcon(gtx, tab.Path, image.Pt(d, d), fileIconTint(a.ui, tab.Path, active))
+					return D{Size: image.Pt(d, d)}
 				}),
-				layout.Rigid(func(gtx C) D { return D{Size: image.Pt(gtx.Dp(6), 0)} }),
+				layout.Rigid(func(gtx C) D { return D{Size: image.Pt(gtx.Dp(7), 0)} }),
 				layout.Rigid(func(gtx C) D {
-					l := a.txt(tab.Name(), 12, tabColor(a.ui, active), 400)
+					col := tabColor(a.ui, active)
+					if !active && openClk.Hovered() {
+						col = a.ui.Text
+					}
+					weight := font.Weight(400)
+					if active {
+						weight = 500
+					}
+					l := a.txt(tab.Name(), textBody, col, weight)
 					l.MaxLines = 1
 					// Cap long file names so one file cannot occupy the strip.
-					if max := gtx.Dp(unit.Dp(180)); gtx.Constraints.Max.X > max {
-						gtx.Constraints.Max.X = max
+					// The compact cap keeps several tabs visible at once.
+					capW := gtx.Dp(unit.Dp(160))
+					if a.layoutCompact {
+						capW = gtx.Dp(unit.Dp(104))
+					}
+					if gtx.Constraints.Max.X > capW {
+						gtx.Constraints.Max.X = capW
 					}
 					return l.Layout(gtx)
 				}),
-				layout.Rigid(func(gtx C) D { return D{Size: image.Pt(gtx.Dp(6), 0)} }),
+				layout.Rigid(func(gtx C) D {
+					if !tab.Dirty {
+						return D{}
+					}
+					return layout.Inset{Left: unit.Dp(7)}.Layout(gtx, func(gtx C) D {
+						d := gtx.Dp(unit.Dp(6))
+						gtx.Constraints = layout.Exact(image.Pt(d, d))
+						paint.FillShape(gtx.Ops, a.ui.Accent, clip.Ellipse{Max: image.Pt(d, d)}.Op(gtx.Ops))
+						return D{Size: image.Pt(d, d)}
+					})
+				}),
 				layout.Rigid(func(gtx C) D {
 					return clickable(gtx, closeClk, pointer.CursorPointer, func(gtx C) D {
 						if clickedState(closeClk) {
@@ -218,9 +383,20 @@ func (a *App) tabPill(gtx C, idx int, tab *Tab, active bool) D {
 							idx := idx
 							a.post(func() { a.closeTab(idx) })
 						}
-						return layout.Inset{Left: unit.Dp(2), Right: unit.Dp(2)}.Layout(gtx, func(gtx C) D {
-							return a.txt("×", 13, a.ui.TextFaint, 400).Layout(gtx)
-						})
+						sz := image.Pt(gtx.Dp(unit.Dp(20)), gtx.Dp(unit.Dp(20)))
+						gtx.Constraints = layout.Exact(sz)
+						if closeClk.Hovered() {
+							fillRRect(gtx, image.Rect(0, 0, sz.X, sz.Y), a.ui.Surface3, float32(sz.Y)/2)
+						}
+						col := a.ui.TextFaint
+						if closeClk.Hovered() {
+							col = a.ui.Text
+						}
+						d := gtx.Dp(unit.Dp(10))
+						off := op.Offset(image.Pt((sz.X-d)/2, (sz.Y-d)/2)).Push(gtx.Ops)
+						a.drawIcon(gtx, icoX, image.Pt(d, d), col)
+						off.Pop()
+						return D{Size: sz}
 					})
 				}),
 			)
@@ -244,38 +420,33 @@ func (a *App) tabPill(gtx C, idx int, tab *Tab, active bool) D {
 			}
 			a.currentTabList().ScrollTo(idx)
 		}
-		// VSCode tabs are flat: the active tab blends into the editor and
-		// carries a hairline accent on top instead of a rounded pill.
-		hh := gtx.Dp(unit.Dp(34))
+		hh := gtx.Dp(unit.Dp(32))
 		sz := image.Pt(inner.Size.X, hh)
-		bg := color.NRGBA{}
+		// Active tab: lifted pill on Surface2 with a hairline and a gradient
+		// underline. Inactive tabs are transparent with a soft hover pill.
+		clipArea := clip.Rect{Max: sz}.Push(gtx.Ops)
+		radius := float32(gtx.Dp(radiusMd))
 		if active {
-			bg = a.ui.Bg
+			fillRRect(gtx, image.Rect(0, 0, sz.X, sz.Y), a.ui.Surface2, radius)
+			strokeRRect(gtx, image.Rect(0, 0, sz.X, sz.Y), a.ui.LineSoft, radius)
 		} else if openClk.Hovered() {
-			bg = a.ui.Surface3
+			fillRRect(gtx, image.Rect(0, 1, sz.X, sz.Y-1), a.ui.Hover, radius)
 		}
-		fillRRect(gtx, image.Rect(0, 0, sz.X, sz.Y), bg, 0)
 		if active {
-			accentH := max(1, gtx.Dp(unit.Dp(1)))
-			paint.FillShape(gtx.Ops, a.ui.Accent, clip.Rect{Min: image.Pt(0, 0), Max: image.Pt(sz.X, accentH)}.Op())
+			barInset := gtx.Dp(unit.Dp(10))
+			if sz.X > barInset*2+6 {
+				fillGradientRRect(gtx, image.Rect(barInset, sz.Y-3, sz.X-barInset, sz.Y-1), 1, a.ui.GradFrom, a.ui.GradTo, true)
+			}
 		}
-		paint.FillShape(gtx.Ops, a.ui.LineSoft, clip.Rect{Min: image.Pt(sz.X-1, 0), Max: image.Pt(sz.X, sz.Y)}.Op())
-		// The recorded content is laid out at its natural height; replay it
-		// vertically centered inside the pill instead of top-aligned.
-		dy := (sz.Y - inner.Size.Y) / 2
-		if dy > 0 {
+		// Replay the recorded content vertically centred inside the pill.
+		if dy := (sz.Y - inner.Size.Y) / 2; dy > 0 {
 			off := op.Offset(image.Pt(0, dy)).Push(gtx.Ops)
 			call.Add(gtx.Ops)
 			off.Pop()
 		} else {
 			call.Add(gtx.Ops)
 		}
-		if tab.Dirty {
-			dot := gtx.Dp(unit.Dp(6))
-			off := op.Offset(image.Pt(gtx.Dp(unit.Dp(11)), (sz.Y-dot)/2)).Push(gtx.Ops)
-			paint.FillShape(gtx.Ops, a.ui.Accent, clip.Ellipse{Max: image.Pt(dot, dot)}.Op(gtx.Ops))
-			off.Pop()
-		}
+		clipArea.Pop()
 		// Drag the tab anywhere on the pill. Pass-through keeps the nested
 		// close button and the activation click working underneath.
 		func() {
@@ -288,6 +459,9 @@ func (a *App) tabPill(gtx C, idx int, tab *Tab, active bool) D {
 }
 
 func (a *App) tabDragFor(path string) *gesture.Drag {
+	if a.tabDragSeen != nil {
+		a.tabDragSeen[path] = struct{}{}
+	}
 	if a.tabDrags == nil {
 		a.tabDrags = map[string]*gesture.Drag{}
 	}
@@ -365,23 +539,32 @@ func (a *App) moveTabBy(tab *Tab, delta int) bool {
 	return true
 }
 
+// iconChip is a 32dp ghost icon button used in the header. Passing the accent
+// colour marks it as active (soft accent tile).
 func (a *App) iconChip(gtx C, clk *widget.Clickable, draw func(C, image.Point, color.NRGBA), fn func(), col color.NRGBA) D {
 	return clickable(gtx, clk, pointer.CursorPointer, func(gtx C) D {
 		if clickedState(clk) {
 			fn()
 		}
-		bg := color.NRGBA{}
-		if clk.Hovered() {
-			bg = a.ui.Surface3
-		}
-		sz := gtx.Dp(unit.Dp(30))
+		sz := gtx.Dp(unit.Dp(32))
 		gtx.Constraints = layout.Exact(image.Pt(sz, sz))
-		fillRRect(gtx, image.Rect(0, 0, sz, sz), bg, float32(gtx.Dp(unit.Dp(8))))
-		return layout.Center.Layout(gtx, func(gtx C) D {
-			d := gtx.Dp(unit.Dp(15))
-			gtx.Constraints = layout.Exact(image.Pt(d, d))
-			draw(gtx, image.Pt(d, d), col)
-			return D{Size: image.Pt(d, d)}
-		})
+		bg := color.NRGBA{}
+		if col == a.ui.Accent {
+			bg = a.ui.AccentSoft
+		}
+		if clk.Hovered() {
+			if bg.A == 0 {
+				bg = a.ui.Surface2
+			}
+			if col == a.ui.TextFaint {
+				col = a.ui.Text
+			}
+		}
+		fillRRect(gtx, image.Rect(0, 0, sz, sz), bg, float32(gtx.Dp(unit.Dp(9))))
+		d := gtx.Dp(unit.Dp(16))
+		off := op.Offset(image.Pt((sz-d)/2, (sz-d)/2)).Push(gtx.Ops)
+		draw(gtx, image.Pt(d, d), col)
+		off.Pop()
+		return D{Size: image.Pt(sz, sz)}
 	})
 }

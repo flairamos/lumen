@@ -2,7 +2,6 @@ package app
 
 import (
 	"go/ast"
-	"go/parser"
 	"go/token"
 	"path"
 	"sort"
@@ -137,8 +136,9 @@ func importInsertionSpecs(text string, specs []importSpec) (block string, runeOf
 		return "", 0, 0, false
 	}
 	sort.Slice(specs, func(i, j int) bool { return specs[i].Path < specs[j].Path })
-	fset := token.NewFileSet()
-	file, _ := parser.ParseFile(fset, "autoimport.go", text, parser.AllErrors|parser.ParseComments)
+	// The parse cache already holds this text (missingAutoImports parsed it a
+	// moment ago), so the second full parse of the keystroke path is avoided.
+	file, fset := parseGoFileCached(text)
 	if file == nil {
 		return "", 0, 0, false
 	}

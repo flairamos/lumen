@@ -20,12 +20,16 @@ func TestDrawerTabsExcludeHistory(t *testing.T) {
 func TestGitHistoryLivesInSourceControlTab(t *testing.T) {
 	a := newHeadlessApp()
 	a.openGitHistory("")
-	if !a.showDrawer || a.drawerTab != 1 || !a.gitHistoryMode {
-		t.Fatalf("history mode: show=%v tab=%d mode=%v", a.showDrawer, a.drawerTab, a.gitHistoryMode)
+	if !a.showDrawer || a.drawerTab != 1 || a.gitView != gitViewHistory {
+		t.Fatalf("history view: show=%v tab=%d view=%v", a.showDrawer, a.drawerTab, a.gitView)
 	}
 	a.openSourceControl()
-	if a.drawerTab != 1 || a.gitHistoryMode {
-		t.Fatalf("changes mode: tab=%d mode=%v", a.drawerTab, a.gitHistoryMode)
+	if a.drawerTab != 1 || a.gitView != gitViewChanges {
+		t.Fatalf("changes view: tab=%d view=%v", a.drawerTab, a.gitView)
+	}
+	a.openGitStash()
+	if a.drawerTab != 1 || a.gitView != gitViewStash {
+		t.Fatalf("stash view: tab=%d view=%v", a.drawerTab, a.gitView)
 	}
 }
 

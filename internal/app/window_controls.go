@@ -2,17 +2,15 @@ package app
 
 import (
 	"image"
-	"image/color"
+	"time"
 
-	"gioui.org/f32"
 	"gioui.org/io/pointer"
 	"gioui.org/io/system"
 	"gioui.org/layout"
+	"gioui.org/op"
 	"gioui.org/op/clip"
-	"gioui.org/op/paint"
 	"gioui.org/unit"
 	"gioui.org/widget"
-	"time"
 )
 
 // dragArea registers a system move gesture (HTCAPTION) on blank title-bar
@@ -33,9 +31,9 @@ func (a *App) dragArea(gtx C) D {
 func (a *App) windowMinButton(gtx C) D {
 	h := gtx.Constraints.Max.Y
 	if h <= 0 {
-		h = gtx.Dp(unit.Dp(52))
+		h = gtx.Dp(headerHeight)
 	}
-	return a.windowButton(gtx, &a.clkWinMin, winGlyphMinimize, h, false, func() {
+	return a.windowButton(gtx, &a.clkWinMin, icoMinus, h, false, func() {
 		if a.hwnd != 0 {
 			minimizeWindow(a.hwnd)
 		}
@@ -45,13 +43,13 @@ func (a *App) windowMinButton(gtx C) D {
 func (a *App) windowMaxButton(gtx C) D {
 	h := gtx.Constraints.Max.Y
 	if h <= 0 {
-		h = gtx.Dp(unit.Dp(52))
+		h = gtx.Dp(headerHeight)
 	}
-	kind := winGlyphMaximize
+	id := icoSquare
 	if a.maximized {
-		kind = winGlyphRestore
+		id = icoRestore
 	}
-	return a.windowButton(gtx, &a.clkWinMax, kind, h, false, a.toggleMaximize)
+	return a.windowButton(gtx, &a.clkWinMax, id, h, false, a.toggleMaximize)
 }
 
 // toggleMaximize resizes the frameless window to the monitor work area and
@@ -85,63 +83,34 @@ func (a *App) toggleMaximize() {
 func (a *App) windowCloseButton(gtx C) D {
 	h := gtx.Constraints.Max.Y
 	if h <= 0 {
-		h = gtx.Dp(unit.Dp(52))
+		h = gtx.Dp(headerHeight)
 	}
-	return a.windowButton(gtx, &a.clkWinClose, winGlyphClose, h, true, a.requestAppClose)
+	return a.windowButton(gtx, &a.clkWinClose, icoX, h, true, a.requestAppClose)
 }
 
-type winGlyph int
-
-const (
-	winGlyphMinimize winGlyph = iota
-	winGlyphMaximize
-	winGlyphRestore
-	winGlyphClose
-)
-
-func (a *App) windowButton(gtx C, clk *widget.Clickable, kind winGlyph, h int, danger bool, fn func()) D {
-	w := gtx.Dp(unit.Dp(46))
+func (a *App) windowButton(gtx C, clk *widget.Clickable, id iconID, h int, danger bool, fn func()) D {
+	w := gtx.Dp(unit.Dp(42))
 	return clickable(gtx, clk, pointer.CursorPointer, func(gtx C) D {
 		if clickedState(clk) {
 			fn()
 		}
 		gtx.Constraints = layout.Exact(image.Pt(w, h))
-		var bg color.NRGBA
 		fg := a.ui.TextDim
+		radius := float32(gtx.Dp(unit.Dp(9)))
 		if clk.Hovered() {
+			tile := image.Rect(4, 4, w-4, h-4)
 			if danger {
-				bg = rgb(0xc42b1c)
-				fg = color.NRGBA{R: 0xff, G: 0xff, B: 0xff, A: 0xff}
+				fillRRect(gtx, tile, mixOpaque(a.ui.BgDeep, a.ui.Err, 0.24), radius)
+				fg = a.ui.Err
 			} else {
-				bg = a.ui.Surface3
+				fillRRect(gtx, tile, a.ui.Surface2, radius)
 				fg = a.ui.Text
 			}
 		}
-		fillMax(gtx, bg)
-		cx := float32(w) / 2
-		cy := float32(h) / 2
-		const arm = 5
-		switch kind {
-		case winGlyphMinimize:
-			var p clip.Path
-			p.Begin(gtx.Ops)
-			p.MoveTo(f32.Pt(cx-5, cy))
-			p.LineTo(f32.Pt(cx+5, cy))
-			paint.FillShape(gtx.Ops, fg, clip.Stroke{Path: p.End(), Width: 1.3}.Op())
-		case winGlyphMaximize:
-			drawSquareGlyph(gtx, cx, cy, 10, fg)
-		case winGlyphRestore:
-			drawSquareGlyph(gtx, cx-1, cy-1, 9, fg)
-			drawSquareGlyph(gtx, cx+1.5, cy+1.5, 8, fg)
-		case winGlyphClose:
-			var p clip.Path
-			p.Begin(gtx.Ops)
-			p.MoveTo(f32.Pt(cx-arm, cy-arm))
-			p.LineTo(f32.Pt(cx+arm, cy+arm))
-			p.MoveTo(f32.Pt(cx+arm, cy-arm))
-			p.LineTo(f32.Pt(cx-arm, cy+arm))
-			paint.FillShape(gtx.Ops, fg, clip.Stroke{Path: p.End(), Width: 1.35}.Op())
-		}
+		d := gtx.Dp(unit.Dp(15))
+		off := op.Offset(image.Pt((w-d)/2, (h-d)/2)).Push(gtx.Ops)
+		a.drawIcon(gtx, id, image.Pt(d, d), fg)
+		off.Pop()
 		return D{Size: image.Pt(w, h)}
 	})
 }
@@ -152,16 +121,4 @@ func (a *App) windowButton(gtx C, clk *widget.Clickable, kind winGlyph, h int, d
 func resizeLater(hwnd uintptr, x, y, w, h int) {
 	time.Sleep(20 * time.Millisecond)
 	resizeWindow(hwnd, x, y, w, h)
-}
-
-func drawSquareGlyph(gtx C, cx, cy, size float32, col color.NRGBA) {
-	half := size / 2
-	var p clip.Path
-	p.Begin(gtx.Ops)
-	p.MoveTo(f32.Pt(cx-half, cy-half))
-	p.LineTo(f32.Pt(cx+half, cy-half))
-	p.LineTo(f32.Pt(cx+half, cy+half))
-	p.LineTo(f32.Pt(cx-half, cy+half))
-	p.Close()
-	paint.FillShape(gtx.Ops, col, clip.Stroke{Path: p.End(), Width: 1.15}.Op())
 }

@@ -17,7 +17,8 @@ import (
 // in a headless test run.
 func newHeadlessApp() *App {
 	a := &App{}
-	a.ui, _ = newUI(true, "#f0b03c")
+	a.initListAxes()
+	a.ui, a.syn = newUI(true, "#f0b03c")
 	a.th = newMaterialTheme(a.ui)
 	a.overlayActs = map[string]*widget.Clickable{}
 	a.largeCh = make(chan largeIndexResult, 4)

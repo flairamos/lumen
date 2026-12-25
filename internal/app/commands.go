@@ -5,7 +5,6 @@ import (
 	"fmt"
 	"sort"
 	"strings"
-	"time"
 
 	"gioui.org/io/event"
 	"gioui.org/io/key"
@@ -83,7 +82,20 @@ func (a *App) ExecuteCommand(id string) bool {
 	}
 	a.showPalette = false
 	cmd.Run()
+	// The palette input kept the focus when it closed, so the editor neither
+	// drew its caret nor received any key. Give the focus back unless the
+	// command opened something that wants it.
+	a.restoreFocusAfterOverlay()
 	return true
+}
+
+// restoreFocusAfterOverlay gives the keyboard back to the editor when no
+// overlay is open any more. A command that opened a card keeps its own focus.
+func (a *App) restoreFocusAfterOverlay() {
+	if a.anyOverlay() || a.showImportPopup || a.showLogoMenu {
+		return
+	}
+	a.focusEditor()
 }
 
 func (a *App) commandList() []Command {
@@ -311,13 +323,42 @@ func eventChordCandidates(ke key.Event) []string {
 
 // --- app keymap -----------------------------------------------------------
 
+// keyConflict records a user binding that was refused because another command
+// already owns the chord.
+type keyConflict struct {
+	Command string
+	Chord   string
+	Owner   string
+}
+
+// resolvedKeymap is the outcome of the command registry and the user's
+// overrides.
 type resolvedKeymap struct {
 	filters    []event.Filter
 	filtersEsc []event.Filter
+	// filtersNoF holds every chord except the function keys. The terminal
+	// claims the F keys itself (F1-F12 are meaningful to a shell), so the
+	// global shortcuts step aside while a terminal pane has the focus.
+	filtersNoF []event.Filter
 	byKey      map[string]string
 }
 
+// isFunctionKey reports whether a key name is an F key (F1 ... F24).
+func isFunctionKey(name key.Name) bool {
+	s := string(name)
+	if len(s) < 2 || (s[0] != 'F' && s[0] != 'f') {
+		return false
+	}
+	for i := 1; i < len(s); i++ {
+		if s[i] < '0' || s[i] > '9' {
+			return false
+		}
+	}
+	return true
+}
+
 func (a *App) rebuildKeymap() {
+	a.keyConflicts = a.keyConflicts[:0]
 	byKey := map[string]string{}
 	chords := map[string]keyChord{}
 
@@ -359,20 +400,45 @@ func (a *App) rebuildKeymap() {
 			continue
 		}
 		removeCommand(id)
+		if owner, taken := byKey[chord.text]; taken && owner != id {
+			// Another command already owns this chord. Keeping the original
+			// owner is safer than silently taking the shortcut away from it,
+			// and the clash is reported instead of passing unnoticed.
+			a.keyConflicts = append(a.keyConflicts, keyConflict{
+				Command: id, Chord: chord.text, Owner: owner,
+			})
+			continue
+		}
 		byKey[chord.text] = id
 		chords[chord.text] = chord
 	}
+	a.keyConflictCount = len(a.keyConflicts)
 
 	// Alt+Enter opens the import popup and needs the layout context, so it is
 	// dispatched specially rather than through a Command.Run closure.
 	altEnter := parseMustChord("Alt+Enter")
 	filters := make([]event.Filter, 0, len(chords)+2)
+	filtersNoF := make([]event.Filter, 0, len(chords)+2)
 	for _, chord := range chords {
-		filters = append(filters, chord.filters()...)
+		cf := chord.filters()
+		filters = append(filters, cf...)
+		if isFunctionKey(chord.name) {
+			// The terminal owns the function keys while it has the focus.
+			continue
+		}
+		filtersNoF = append(filtersNoF, cf...)
 	}
 	filters = append(filters, altEnter.filters()...)
+	filtersNoF = append(filtersNoF, altEnter.filters()...)
 	filtersEsc := append(append([]event.Filter{}, filters...), key.Filter{Name: key.NameEscape})
-	a.keymap = resolvedKeymap{filters: filters, filtersEsc: filtersEsc, byKey: byKey}
+	a.keymap = resolvedKeymap{
+		filters:    filters,
+		filtersEsc: filtersEsc,
+		filtersNoF: filtersNoF,
+		byKey:      byKey,
+	}
+	// The shortcut groups follow the keymap.
+	a.keyHelpCache = nil
 }
 
 func parseMustChord(s string) keyChord {
@@ -397,6 +463,11 @@ func (a *App) effectiveKeys(id string) []string {
 }
 
 func (a *App) keyHelpGroups() []keyHelpGroup {
+	// The groups only change with the keymap, so they are cached: the panel
+	// rebuilt ~150 commands and sorted the whole keymap for every frame.
+	if a.keyHelpCache != nil {
+		return a.keyHelpCache
+	}
 	order := []string{"文件", "编辑", "转到", "视图", "Go", "Git", "工作区", "外观", "工具", "调试", "帮助"}
 	grouped := map[string][]keyHelpRow{}
 	for _, cmd := range a.commandList() {
@@ -434,6 +505,7 @@ func (a *App) keyHelpGroups() []keyHelpGroup {
 		{Label: "命令面板选择 / 执行", Keys: "↑ ↓ / Enter"},
 		{Label: "光标处导入提示", Keys: "Alt+Enter"},
 	}})
+	a.keyHelpCache = out
 	return out
 }
 
@@ -536,17 +608,31 @@ func (a *App) builtinCommands() []Command {
 		{ID: "git.mergeEditor", Label: "Git: 打开冲突合并编辑器", Category: "Git", Run: a.openMergeEditorForActive},
 		{ID: "git.ignoreSettings", Label: "Git: 忽略工作区 settings.json", Category: "Git", Run: a.ignoreWorkspaceSettings},
 		{ID: "git.discardAll", Label: "Git: 放弃全部已跟踪更改", Category: "Git", Run: a.gitDiscardAll},
-		{ID: "git.stash.push", Label: "Git: 贮藏当前更改", Category: "Git", Run: func() {
-			a.gitRun("贮藏", "已贮藏当前更改", 20*time.Second, "stash", "push")
+		{ID: "git.stash.push", Label: "Git: 贮藏当前更改", Category: "Git", Run: a.gitStashPush},
+		{ID: "git.stash.pop", Label: "Git: 恢复最近的贮藏", Category: "Git", Run: a.gitStashPopLatest},
+		{ID: "git.stash.panel", Label: "Git: 打开贮藏面板", Category: "Git", Run: a.openGitStash},
+		{ID: "git.sequencer.continue", Label: "Git: 继续拣选/回退/合并", Category: "Git", Run: func() { a.gitSequencerContinue() }},
+		{ID: "git.sequencer.abort", Label: "Git: 中止拣选/回退/合并", Category: "Git", Run: func() { a.gitSequencerAbort() }},
+		{ID: "git.blame.file", Label: "Git: 查看当前文件 Blame", Category: "Git", Run: func() {
+			if tab := a.activeTab(); tab != nil {
+				a.openGitBlame(tab.Path)
+			} else {
+				a.status = "没有打开的文件"
+			}
 		}},
-		{ID: "git.stash.pop", Label: "Git: 恢复最近的贮藏", Category: "Git", Run: func() {
-			a.gitRun("恢复贮藏", "已恢复最近的贮藏", 20*time.Second, "stash", "pop")
-		}},
+		{ID: "git.tag.create", Label: "Git: 新建标签…", Category: "Git", Run: func() { a.openGitCreateTagAt("") }},
+		{ID: "git.tag.delete", Label: "Git: 删除标签…", Category: "Git", Run: a.pickGitDeleteTag},
+		{ID: "git.reset", Label: "Git: 重置当前分支…", Category: "Git", Run: a.paletteGitReset},
+		{ID: "git.revert", Label: "Git: 回退提交…", Category: "Git", Run: a.paletteGitRevert},
+		{ID: "git.cherryPick", Label: "Git: 拣选提交…", Category: "Git", Run: a.paletteGitCherryPick},
+		{ID: "git.remote.manage", Label: "Git: 管理远端…", Category: "Git", Run: a.openGitRemoteManager},
+		{ID: "git.pull.rebase", Label: "Git: 拉取（变基 --rebase）", Category: "Git", Run: func() { a.gitPullWith("--rebase") }},
+		{ID: "git.pull.merge", Label: "Git: 拉取（合并 --no-ff）", Category: "Git", Run: func() { a.gitPullWith("--no-ff") }},
 
 		{ID: "workspace.open", Label: "打开文件夹…", Category: "工作区", Run: a.pickFolderAsync},
 		{ID: "workspace.switch", Label: "切换工作区…", Category: "工作区", Keys: []string{"Ctrl+Shift+O"}, Run: a.openWorkspacePicker},
 		{ID: "workspace.close", Label: "关闭工作区", Category: "工作区", Run: a.closeWorkspace},
-		{ID: "workspace.menu", Label: "工作区菜单", Category: "工作区", Run: func() { a.showWorkspace = true }},
+		{ID: "workspace.menu", Label: "工作区菜单", Category: "工作区", Run: a.openWorkspacePicker},
 
 		{ID: "appearance.theme", Label: "切换深色/浅色主题", Category: "外观", Run: a.toggleTheme},
 		{ID: "keybindings.reset", Label: "重置自定义快捷键", Category: "视图", Run: a.resetKeybindings},
@@ -631,7 +717,7 @@ func (a *App) togglePanel(tab int) {
 	a.showDrawer = true
 	a.drawerTab = tab
 	if tab == 1 {
-		a.gitHistoryMode = false
+		a.gitView = gitViewChanges
 		a.gitRequestRefresh()
 	}
 	if tab == 2 && a.terminalPane != nil {
@@ -718,6 +804,16 @@ func (a *App) handleKeyCapture(gtx C) {
 		}
 		if a.settings.Keybindings == nil {
 			a.settings.Keybindings = map[string]string{}
+		}
+		// A chord that another command already owns is reported instead of
+		// silently taking the shortcut away from it.
+		if owner, taken := a.keymap.byKey[chord]; taken && owner != a.keyCaptureID {
+			name := owner
+			if cmd, ok := a.cmds.get(owner); ok {
+				name = cmd.Label
+			}
+			a.finishKeyCapture(fmt.Sprintf("%s 已被「%s」占用，未绑定", chord, name))
+			return
 		}
 		a.settings.Keybindings[a.keyCaptureID] = chord
 		label := a.keyCaptureID

@@ -8,4 +8,6 @@ func shellOpen(target string) { _ = target }
 
 func detectDefaultShell() (shell, label string) { return "cmd.exe", "cmd.exe" }
 
+func detectAvailableShells() []availableShell { return nil }
+
 func shellDisplayName(path string) string { return path }

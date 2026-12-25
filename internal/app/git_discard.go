@@ -33,43 +33,63 @@ func (a *App) askGitDiscard(ch gitChange) {
 }
 
 func (a *App) gitDiscardChange(ch gitChange) {
+	a.gitDiscardChanges([]gitChange{ch}, "放弃更改…", "已放弃更改")
+}
+
+// gitDiscardChanges discards the working-tree changes of a snapshotted list in
+// one serialized action. The multi-selection passes its rows here; a path that
+// fails does not stop the others, the failures are reported together.
+func (a *App) gitDiscardChanges(changes []gitChange, label, success string) {
+	if len(changes) == 0 {
+		return
+	}
 	repo := a.gitRepoRoot()
 	if repo == "" {
 		a.gitNotify("当前工作区不是 Git 仓库")
 		return
 	}
-	if !a.gitBegin("放弃更改…") {
+	if !a.gitBegin(label) {
 		return
 	}
-	untracked := ch.Index == '?' && ch.Worktree == '?'
-	a.gitGo("已放弃更改", false, func() error {
-		if untracked {
-			target := filepath.Join(repo, filepath.FromSlash(ch.Path))
-			rel, err := filepath.Rel(repo, target)
-			if err != nil || rel == ".." || strings.HasPrefix(rel, ".."+string(filepath.Separator)) {
-				return fmt.Errorf("路径不在仓库内")
+	a.gitGo(success, false, func() error {
+		var failed []string
+		for _, ch := range changes {
+			if err := gitDiscardPath(repo, ch); err != nil {
+				failed = append(failed, ch.DisplayPath()+": "+shortGitError(err))
 			}
-			if err := os.RemoveAll(target); err != nil {
-				return err
-			}
-			return nil
 		}
-		paths := []string{ch.Path}
-		if ch.OrigPath != "" && ch.OrigPath != ch.Path {
-			paths = append(paths, ch.OrigPath)
-		}
-		// Discard only the working tree. Resetting the index as well would
-		// silently throw away staged content (and delete staged new files).
-		args := append([]string{"--literal-pathspecs", "restore", "--worktree", "--"}, paths...)
-		if _, err := runGitTimeout(repo, 20*time.Second, args...); err == nil {
-			return nil
-		}
-		// Older git builds do not know `restore`; `checkout -- <path>` is the
-		// worktree-only equivalent (no HEAD argument, so the index is kept).
-		args = append([]string{"--literal-pathspecs", "checkout", "--"}, paths...)
-		_, err := runGitTimeout(repo, 20*time.Second, args...)
-		return err
+		return gitBatchError(len(changes), failed)
 	})
+}
+
+// gitDiscardPath discards one working-tree change: an untracked file is
+// deleted, everything else is restored from the index. It is the per-path half
+// of gitDiscardChanges so the multi-selection can loop over it.
+func gitDiscardPath(repo string, ch gitChange) error {
+	untracked := ch.Index == '?' && ch.Worktree == '?'
+	if untracked {
+		target := filepath.Join(repo, filepath.FromSlash(ch.Path))
+		rel, err := filepath.Rel(repo, target)
+		if err != nil || rel == ".." || strings.HasPrefix(rel, ".."+string(filepath.Separator)) {
+			return fmt.Errorf("路径不在仓库内")
+		}
+		return os.RemoveAll(target)
+	}
+	paths := []string{ch.Path}
+	if ch.OrigPath != "" && ch.OrigPath != ch.Path {
+		paths = append(paths, ch.OrigPath)
+	}
+	// Discard only the working tree. Resetting the index as well would
+	// silently throw away staged content (and delete staged new files).
+	args := append([]string{"--literal-pathspecs", "restore", "--worktree", "--"}, paths...)
+	if _, err := runGitTimeout(repo, 20*time.Second, args...); err == nil {
+		return nil
+	}
+	// Older git builds do not know `restore`; `checkout -- <path>` is the
+	// worktree-only equivalent (no HEAD argument, so the index is kept).
+	args = append([]string{"--literal-pathspecs", "checkout", "--"}, paths...)
+	_, err := runGitTimeout(repo, 20*time.Second, args...)
+	return err
 }
 
 func (a *App) openGitNewBranch() {
@@ -118,11 +138,15 @@ func (a *App) gitDeleteBranch(name string) {
 		a.gitNotify("当前工作区不是 Git 仓库")
 		return
 	}
+	if !gitBranchNameValid(repo, name) {
+		a.gitNotify("分支名无效，已拒绝删除")
+		return
+	}
 	if !a.gitBegin("删除分支…") {
 		return
 	}
 	a.gitGo("已删除分支 "+name, false, func() error {
-		_, err := runGitTimeout(repo, 20*time.Second, "branch", "-d", name)
+		_, err := runGitTimeout(repo, 20*time.Second, "branch", "-d", "--", name)
 		return err
 	})
 }
@@ -142,11 +166,15 @@ func (a *App) gitMergeBranch(name string) {
 		a.gitNotify("当前工作区不是 Git 仓库")
 		return
 	}
+	if !gitBranchNameValid(repo, name) {
+		a.gitNotify("分支名无效，已拒绝合并")
+		return
+	}
 	if !a.gitBegin("合并分支…") {
 		return
 	}
 	a.gitGo("已合并 "+name, false, func() error {
-		_, err := runGitTimeout(repo, 60*time.Second, "merge", "--no-edit", name)
+		_, err := runGitTimeout(repo, 60*time.Second, "merge", "--no-edit", "--", "refs/heads/"+name)
 		return err
 	})
 }
@@ -211,18 +239,29 @@ func (a *App) gitDiscardAll() {
 		a.gitNotify("当前工作区不是 Git 仓库")
 		return
 	}
-	a.openGitConfirm("放弃全部更改", "还原所有已跟踪文件的本地更改？未跟踪文件不会被删除。", true, func() {
+	a.openGitConfirm("放弃全部更改", "还原所有已跟踪文件的本地更改？已暂存的内容会保留，未跟踪和已暂存的新文件不会被删除。", true, func() {
 		if !a.gitBegin("放弃全部更改…") {
 			return
 		}
 		a.gitGo("已放弃全部更改", false, func() error {
-			if _, err := runGitTimeout(repo, 30*time.Second, "restore", "--staged", "--worktree", "--", "."); err != nil {
-				_, err = runGitTimeout(repo, 30*time.Second, "checkout", "HEAD", "--", ".")
-				return err
-			}
-			return nil
+			return gitDiscardAllInRepo(repo)
 		})
 	})
+}
+
+// gitDiscardAllInRepo restores every tracked file in the working tree.
+//
+// Worktree only: resetting the index as well would silently throw away staged
+// content and delete staged new files, which is the opposite of what the
+// confirmation promises.
+func gitDiscardAllInRepo(repo string) error {
+	if _, err := runGitTimeout(repo, 30*time.Second, "restore", "--worktree", "--", "."); err != nil {
+		// Older git builds do not know `restore`; `checkout -- .` is the
+		// worktree-only equivalent (no HEAD argument, so the index is kept).
+		_, err = runGitTimeout(repo, 30*time.Second, "checkout", "--", ".")
+		return err
+	}
+	return nil
 }
 
 // gitUntrackedDir reports porcelain's untracked-directory form ("dir/"). The

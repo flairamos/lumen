@@ -1,8 +1,10 @@
 package gvcode
 
 import (
+	"cmp"
 	"image"
 	"image/color"
+	"slices"
 	"sort"
 
 	"gioui.org/layout"
@@ -25,7 +27,10 @@ func (e *Editor) buildGutterContext(gtx layout.Context, shaper *text.Shaper) gut
 	textLayout := e.text.TextLayout()
 
 	// Convert internal Paragraphs to gutter.Paragraph slice
-	paragraphs := make([]gutter.Paragraph, 0, len(textLayout.Paragraphs))
+	// Only the paragraphs inside the viewport are collected, so sizing the
+	// slice for the whole document made every frame allocate one entry per
+	// paragraph of a file that may hold thousands of them.
+	paragraphs := make([]gutter.Paragraph, 0, min(len(textLayout.Paragraphs), 64))
 	for i, p := range textLayout.Paragraphs {
 		// Skip paragraphs outside the viewport
 		if p.EndY < viewport.Min.Y {
@@ -63,9 +68,16 @@ func (e *Editor) buildGutterContext(gtx layout.Context, shaper *text.Shaper) gut
 }
 
 // gutterColors returns the GutterColors based on the color palette.
+//
+// The result is cached: the palette is assigned once when the editor is built
+// and the callers only read the struct, so rebuilding it on every frame was
+// pure allocation.
 func (e *Editor) gutterColors() *gutter.GutterColors {
 	if e.colorPalette == nil {
 		return &gutter.GutterColors{}
+	}
+	if e.gutterColorsCache != nil && e.gutterColorsFor == e.colorPalette {
+		return e.gutterColorsCache
 	}
 
 	var text, highlight gvcolor.Color
@@ -87,13 +99,15 @@ func (e *Editor) gutterColors() *gutter.GutterColors {
 		lineHighlight = e.colorPalette.Foreground.MulAlpha(0x30)
 	}
 
-	return &gutter.GutterColors{
+	e.gutterColorsFor = e.colorPalette
+	e.gutterColorsCache = &gutter.GutterColors{
 		Text:          text,
 		TextHighlight: highlight,
 		Background:    gvcolor.Color{}, // Transparent by default
 		LineHighlight: lineHighlight,
 		Custom:        nil,
 	}
+	return e.gutterColorsCache
 }
 
 // paintProviderHighlights paints full-width line highlights from gutter providers.
@@ -104,15 +118,23 @@ func (e *Editor) paintProviderHighlights(gtx layout.Context, ctx gutter.GutterCo
 		return
 	}
 
-	// Build a map of line index to paragraph for quick lookup
-	paraByLine := make(map[int]gutter.Paragraph, len(ctx.Paragraphs))
-	for _, p := range ctx.Paragraphs {
-		paraByLine[p.Index] = p
+	// ctx.Paragraphs is built in document order and filtered, never
+	// reordered, so the index a highlight asks for can be found by binary
+	// search. A map keyed by line was allocated on every frame.
+	findParagraph := func(line int) (gutter.Paragraph, bool) {
+		i := sort.Search(len(ctx.Paragraphs), func(i int) bool {
+			return ctx.Paragraphs[i].Index >= line
+		})
+		if i < len(ctx.Paragraphs) && ctx.Paragraphs[i].Index == line {
+			return ctx.Paragraphs[i], true
+		}
+		return gutter.Paragraph{}, false
 	}
 
-	// Sort highlights by line number
-	sort.Slice(highlights, func(i, j int) bool {
-		return highlights[i].Line < highlights[j].Line
+	// Sort highlights by line number. slices.SortFunc is generic, so it does
+	// not fall back to the reflection sort.Slice uses on every frame.
+	slices.SortFunc(highlights, func(a, b gutter.LineHighlight) int {
+		return cmp.Compare(a.Line, b.Line)
 	})
 
 	// Group consecutive lines with the same color
@@ -126,7 +148,7 @@ func (e *Editor) paintProviderHighlights(gtx layout.Context, ctx gutter.GutterCo
 	scrollOffY := ctx.Viewport.Min.Y
 
 	for _, hl := range highlights {
-		para, ok := paraByLine[hl.Line]
+		para, ok := findParagraph(hl.Line)
 		if !ok {
 			// Line not visible, skip
 			continue

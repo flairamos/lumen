@@ -2,9 +2,11 @@ package app
 
 import (
 	"context"
+	"crypto/sha256"
 	"fmt"
 	"image"
 	"image/color"
+	"path/filepath"
 	"sort"
 	"strings"
 
@@ -209,6 +211,11 @@ func (a *App) openCodeActions() {
 	path := tab.Path
 	line, col := cursorSourcePos(tab)
 	service := a.lsp
+	// The response carries an unversioned `changes` map unless the server
+	// supports documentChanges. Snapshot every open buffer so an edit that
+	// arrives after the user typed again is rejected instead of applied to
+	// shifted offsets.
+	baseline := a.captureEditBaseline()
 	a.status = "正在获取代码操作…"
 	go func() {
 		ctx, cancel := context.WithTimeout(context.Background(), lspRequestTimeout)
@@ -219,7 +226,7 @@ func (a *App) openCodeActions() {
 				a.status = lspErrorStatus("获取代码操作", err)
 				return
 			}
-			items := a.codeActionItems(actions)
+			items := a.codeActionItems(actions, baseline)
 			if len(items) == 0 {
 				a.status = "没有可用的代码操作"
 				return
@@ -230,7 +237,7 @@ func (a *App) openCodeActions() {
 }
 
 // codeActionItems builds the picker rows for code actions. UI goroutine.
-func (a *App) codeActionItems(actions []lsp.CodeAction) []pickerItem {
+func (a *App) codeActionItems(actions []lsp.CodeAction, baseline editBaseline) []pickerItem {
 	items := make([]pickerItem, 0, len(actions))
 	for _, action := range actions {
 		action := action
@@ -243,7 +250,7 @@ func (a *App) codeActionItems(actions []lsp.CodeAction) []pickerItem {
 			Run: func() {
 				switch {
 				case action.Edit != nil:
-					a.applyWorkspaceEdit(action.Edit)
+					a.applyWorkspaceEdit(action.Edit, baseline)
 				case action.Command != nil:
 					// Server-side commands (gopls.run_tests, ...) are not
 					// executed yet; saying so is better than a silent no-op.
@@ -276,6 +283,7 @@ func (a *App) openRename() {
 	a.closeAllOverlays()
 	a.showRename = true
 	a.renameLine, a.renameCol = line, col
+	a.renameBaseline = a.captureEditBaseline()
 	a.renameInput.SetText(word)
 	a.focusTag = &a.renameInput
 }
@@ -319,6 +327,8 @@ func (a *App) applyRename() {
 	}
 	path, line, col := tab.Path, a.renameLine, a.renameCol
 	service := a.lsp
+	baseline := a.renameBaseline
+	a.renameBaseline = nil
 	a.showRename = false
 	a.status = "正在重命名…"
 	go func() {
@@ -334,12 +344,30 @@ func (a *App) applyRename() {
 				a.status = "重命名失败：gopls 未返回编辑结果"
 				return
 			}
-			applied, skipped := a.applyWorkspaceEdit(edit)
+			applied, skipped := a.applyWorkspaceEdit(edit, baseline)
 			if applied > 0 && skipped == 0 {
 				a.status = "已重命名为 " + name
 			}
 		})
 	}()
+}
+
+// editBaseline records the content hash of every open buffer when an async
+// LSP request was issued. The plain `changes` form of a WorkspaceEdit carries
+// no document version, so this snapshot is the only way to notice that the
+// user kept editing a target buffer while the request was in flight.
+type editBaseline map[string][32]byte
+
+// captureEditBaseline hashes every clean/editable open buffer. UI goroutine.
+func (a *App) captureEditBaseline() editBaseline {
+	base := editBaseline{}
+	for _, tab := range a.allTabs() {
+		if tab == nil || tab.Path == "" || tab.Editor == nil || tab.Large != nil {
+			continue
+		}
+		base[filepath.Clean(tab.Path)] = sha256.Sum256([]byte(tab.Editor.Text()))
+	}
+	return base
 }
 
 // workspaceEditDocument is one document's edits collected from a
@@ -388,7 +416,7 @@ func collectWorkspaceEdit(edit *lsp.WorkspaceEdit) []workspaceEditDocument {
 // newer buffer corrupts unrelated code. Every buffer that is changed is
 // reported to gopls with a didChange, because a programmatic SetText bypasses
 // gvcode's ChangeEvent and would otherwise desynchronise the server.
-func (a *App) applyWorkspaceEdit(edit *lsp.WorkspaceEdit) (int, int) {
+func (a *App) applyWorkspaceEdit(edit *lsp.WorkspaceEdit, baseline editBaseline) (int, int) {
 	if edit == nil {
 		a.status = "没有可应用的编辑"
 		return 0, 0
@@ -406,11 +434,30 @@ func (a *App) applyWorkspaceEdit(edit *lsp.WorkspaceEdit) (int, int) {
 			skipped++
 			continue
 		}
+		// A server can name any file URI. Refuse UNC paths (Windows would
+		// authenticate to the remote share) and anything outside the workspace,
+		// so a hostile or hijacked server cannot read or rewrite files the user
+		// never opened.
+		if isNetworkPath(path) || !a.pathInsideRootResolved(path) {
+			skipped++
+			continue
+		}
 		if doc.versioned && a.lsp != nil {
 			version, ok := a.lsp.DocumentVersion(path)
 			if !ok || version != doc.version {
 				skipped++
 				continue
+			}
+		}
+		if !doc.versioned && baseline != nil {
+			// No version to compare: a buffer that was open when the request
+			// started must still hold the exact text the server saw.
+			if sum, wasOpen := baseline[filepath.Clean(path)]; wasOpen {
+				current := a.tabByPath(path)
+				if current == nil || current.Editor == nil || sha256.Sum256([]byte(current.Editor.Text())) != sum {
+					skipped++
+					continue
+				}
 			}
 		}
 		tab := a.tabByPath(path)
@@ -438,7 +485,7 @@ func (a *App) applyWorkspaceEdit(edit *lsp.WorkspaceEdit) (int, int) {
 	case applied == 0:
 		a.status = "没有应用任何编辑"
 	case skipped > 0:
-		a.status = fmt.Sprintf("已应用 %d 处编辑，跳过 %d 个文件（内容已变化或无法打开）", applied, skipped)
+		a.status = fmt.Sprintf("已应用 %d 处编辑，跳过 %d 个文件（内容已变化、无法打开或不在工作区内）", applied, skipped)
 	}
 	// The old diagnostics describe the text that was just replaced.
 	a.updateProblems()

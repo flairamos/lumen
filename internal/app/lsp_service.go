@@ -237,11 +237,12 @@ func (s *lspService) setConfig(root, goplsPath string, tabSize int) {
 func (s *lspService) Start(ctx context.Context) error {
 	// The App fields are read on the caller's goroutine: StartAsync hands the
 	// snapshot to a worker, and the root/settings are only safe to touch where
-	// the App lives.
+	// the App lives. Capture the stop epoch with the configuration so a Stop
+	// that happens while gopls is still launching invalidates this start.
 	s.mu.Lock()
-	root, configured := s.workspaceRoot, s.configuredGopls
+	root, configured, epoch := s.workspaceRoot, s.configuredGopls, s.stopEpoch
 	s.mu.Unlock()
-	return s.start(ctx, root, configured)
+	return s.start(ctx, root, configured, epoch)
 }
 
 // StartAsync starts gopls on a background goroutine without blocking the
@@ -254,7 +255,7 @@ func (s *lspService) Start(ctx context.Context) error {
 // already-completed channel.
 func (s *lspService) StartAsync(ctx context.Context) <-chan error {
 	s.mu.Lock()
-	root, configured := s.workspaceRoot, s.configuredGopls
+	root, configured, epoch := s.workspaceRoot, s.configuredGopls, s.stopEpoch
 	if s.startCh != nil {
 		ch := s.startCh
 		s.mu.Unlock()
@@ -272,7 +273,7 @@ func (s *lspService) StartAsync(ctx context.Context) <-chan error {
 	s.mu.Unlock()
 
 	go func() {
-		err := s.start(ctx, root, configured)
+		err := s.start(ctx, root, configured, epoch)
 		s.mu.Lock()
 		if s.startCh == ch {
 			s.startCh = nil
@@ -285,7 +286,7 @@ func (s *lspService) StartAsync(ctx context.Context) <-chan error {
 }
 
 // start is Start with the App snapshot already taken.
-func (s *lspService) start(ctx context.Context, root, configured string) error {
+func (s *lspService) start(ctx context.Context, root, configured string, epoch int) error {
 	if ctx == nil {
 		ctx = context.Background()
 	}
@@ -300,11 +301,20 @@ func (s *lspService) start(ctx context.Context, root, configured string) error {
 	}
 
 	s.mu.Lock()
+	if s.stopEpoch != epoch {
+		s.mu.Unlock()
+		return fmt.Errorf("lsp_service: 启动已取消: %w", lsp.ErrClosed)
+	}
+	if s.workspaceRoot != root || s.configuredGopls != configured {
+		// The workspace or gopls path changed while the launch was pending;
+		// never start a server for the previous workspace.
+		s.mu.Unlock()
+		return fmt.Errorf("lsp_service: 工作区配置已变化: %w", lsp.ErrClosed)
+	}
 	if s.client != nil || s.state == lspStateStarting {
 		s.mu.Unlock()
 		return errors.New("lsp_service: gopls 已在运行")
 	}
-	epoch := s.stopEpoch
 	s.state = lspStateStarting
 	s.status = lspStatusStarting
 	s.mu.Unlock()
@@ -323,9 +333,9 @@ func (s *lspService) start(ctx context.Context, root, configured string) error {
 	// partially started server. Document notifications that arrive from now on
 	// are queued until markReady flushes them. A Stop that happened while the
 	// process was being launched invalidates this start.
-	if !s.attachClient(client, epoch) {
+	if !s.attachClient(client, epoch, root, configured) {
 		_ = client.Close()
-		s.finishCancelledStart()
+		s.finishCancelledStart(epoch, root, configured)
 		return fmt.Errorf("lsp_service: 启动已取消: %w", lsp.ErrClosed)
 	}
 
@@ -348,10 +358,13 @@ func (s *lspService) start(ctx context.Context, root, configured string) error {
 // previous gopls process, which is gone. epoch is the stopEpoch observed when
 // the start began; when a Stop has happened since, the client is rejected so a
 // workspace that was closed cannot come back to life.
-func (s *lspService) attachClient(client *lsp.Client, epoch int) bool {
+func (s *lspService) attachClient(client *lsp.Client, epoch int, root, configured string) bool {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	if s.stopEpoch != epoch {
+		return false
+	}
+	if s.workspaceRoot != root || s.configuredGopls != configured {
 		return false
 	}
 	s.client = client
@@ -366,9 +379,10 @@ func (s *lspService) attachClient(client *lsp.Client, epoch int) bool {
 // finishCancelledStart records that a start which a Stop invalidated never
 // published a client. It only touches the state while no newer start has
 // already taken over, so it cannot clobber a following StartAsync.
-func (s *lspService) finishCancelledStart() {
+func (s *lspService) finishCancelledStart(epoch int, root, configured string) {
 	s.mu.Lock()
-	if s.client == nil && s.state == lspStateStarting {
+	if s.client == nil && s.state == lspStateStarting &&
+		(s.stopEpoch != epoch || s.workspaceRoot != root || s.configuredGopls != configured) {
 		s.state = lspStateStopped
 		s.status = lspStatusStopped
 	}
@@ -464,8 +478,10 @@ func (s *lspService) detachClient() *lsp.Client {
 	client := s.client
 	s.client = nil
 	// Invalidate any startup that is still running: it must not attach a new
-	// client after this stop returned.
+	// client after this stop returned. Clearing startCh lets the next workspace
+	// launch its own server instead of joining the cancelled one.
 	s.stopEpoch++
+	s.startCh = nil
 	s.docs = make(map[string]*lspDocument)
 	s.pending = make(map[string]*pendingDocument)
 	s.pendingOrder = nil

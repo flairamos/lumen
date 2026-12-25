@@ -20,19 +20,32 @@ type decorationLineSplitter struct {
 	glyphOff int
 	// the last advance offset while iterating through the line.
 	advance fixed.Int26_6
+	// spare is the painter's run buffer widened to its full capacity. The
+	// painter shares that one buffer between the syntax and decoration
+	// passes, and the syntax pass truncates it after every line, so reading
+	// it by length would hide the earlier runs. Widening to cap keeps them
+	// visible, and they are safe to reuse: the painter has already painted
+	// them. Without this the decoration pass silently dropped the syntax
+	// pass's glyph buffers on every line.
+	spare    []painter.RenderRun
+	spareIdx int
 }
 
-// func (rb *decorationLineSplitter) setup(line *layout.Line) {
-// 	//lineIter := line.All()
-// 	//rb.nextGlyph, rb.stopFunc = iter.Pull(lineIter)
-// 	rb.current = painter.RenderRun{}
-// 	rb.advance = fixed.I(0)
-// }
+// takeSpare returns an empty glyph buffer, reusing the one left behind by the
+// run that occupied the same slot in the previous split.
+func (rb *decorationLineSplitter) takeSpare() []text.Glyph {
+	if rb.spareIdx < len(rb.spare) {
+		g := rb.spare[rb.spareIdx].Glyphs[:0]
+		rb.spareIdx++
+		return g
+	}
+	return nil
+}
 
 func (rb *decorationLineSplitter) commitLast(runs *[]painter.RenderRun) {
 	if rb.current.Size() > 0 {
 		*runs = append(*runs, rb.current)
-		rb.current = painter.RenderRun{}
+		rb.current = painter.RenderRun{Glyphs: rb.takeSpare()}
 	}
 }
 
@@ -45,16 +58,26 @@ func (rb *decorationLineSplitter) commitLast(runs *[]painter.RenderRun) {
 // future to save memory if the various metrics the painter needed are stored
 // in the RenderRun.
 func (rb *decorationLineSplitter) Split(line layout.Line, decorations *DecorationTree, runs *[]painter.RenderRun) {
+	// Widened to cap so the runs the syntax pass left behind stay visible.
+	// Appending over those slots only rewrites the RenderRun headers; the
+	// glyph slices handed out are the ones this split fills.
+	rb.spare = (*runs)[:cap(*runs)]
+	rb.spareIdx = 0
 	*runs = (*runs)[:0]
 	rb.runeOff = line.RuneOff
-	rb.current = painter.RenderRun{}
 	rb.advance = fixed.I(0)
 	rb.glyphOff = 0
 
 	tokens := decorations.QueryRange(line.RuneOff, line.RuneOff+line.Runes)
 	if len(tokens) == 0 {
+		// Nothing to decorate. The buffer is left truncated, not reset, so
+		// the syntax pass still finds the earlier runs through cap. No spare
+		// is taken here: a buffer claimed by a run that is never committed
+		// would simply be lost.
+		rb.current = painter.RenderRun{}
 		return
 	}
+	rb.current = painter.RenderRun{Glyphs: rb.takeSpare()}
 
 	// sort according to the priority to determine the painting order.
 	slices.SortFunc(tokens, func(a, b Decoration) int { return cmp.Compare(a.Priority, b.Priority) })

@@ -85,22 +85,27 @@ func (a *App) treeMenuParent() string {
 	return filepath.Dir(a.treeMenuPath)
 }
 
-func (a *App) treeMenuEntries() []struct {
-	id, label string
-	run       func()
-} {
+// treeMenuEntries builds the file/folder context menu out of the shared
+// contextMenuEntry, so the tree menu is drawn by the same card as every other
+// right-click menu in the workbench.
+func (a *App) treeMenuEntries() []contextMenuEntry {
 	// Snapshot the target when the menu is built. The menu is rendered inside
 	// the same card as the tree rows; a pointer event from an underlying row
 	// must never be able to retarget the delete action after the menu opened.
 	path := a.treeMenuPath
 	parent := a.treeMenuParent()
-	idPrefix := "tree.menu."
-	entries := []struct {
-		id, label string
-		run       func()
-	}{
-		{idPrefix + "newfile", "新建文件", func() { a.openTreePrompt("file", parent, "") }},
-		{idPrefix + "newdir", "新建文件夹", func() { a.openTreePrompt("dir", parent, "") }},
+	const idPrefix = "tree.menu."
+	// Like the git menus, every entry closes the menu itself: the shared card
+	// leaves that to its entries.
+	close := func(run func()) func() {
+		return func() {
+			a.treeMenu = false
+			run()
+		}
+	}
+	entries := []contextMenuEntry{
+		{id: idPrefix + "newfile", label: "新建文件", run: close(func() { a.openTreePrompt("file", parent, "") })},
+		{id: idPrefix + "newdir", label: "新建文件夹", run: close(func() { a.openTreePrompt("dir", parent, "") })},
 	}
 	if path != "" && !strings.EqualFold(path, a.root) {
 		deleteLabel := "删除文件"
@@ -108,111 +113,36 @@ func (a *App) treeMenuEntries() []struct {
 			deleteLabel = "删除文件夹"
 		}
 		entries = append(entries,
-			struct {
-				id, label string
-				run       func()
-			}{idPrefix + "rename", "重命名", func() {
+			contextMenuEntry{id: idPrefix + "rename", label: "重命名", run: close(func() {
 				a.openTreePrompt("rename", filepath.Dir(path), path)
-			}},
-			struct {
-				id, label string
-				run       func()
-			}{idPrefix + "delete", deleteLabel, func() { a.openTreeDelete(path) }},
+			})},
+			contextMenuEntry{id: idPrefix + "delete", label: deleteLabel, run: close(func() { a.openTreeDelete(path) })},
 		)
 	}
 	if path != "" {
-		entries = append(entries, struct {
-			id, label string
-			run       func()
-		}{idPrefix + "copy", "复制路径", func() {
-			a.treeMenu = false
+		entries = append(entries, contextMenuEntry{id: idPrefix + "copy", label: "复制路径", run: close(func() {
 			a.clipboardText = path
 			a.status = "已复制路径"
-		}})
+		})})
 	}
 	return entries
 }
 
+// treeMenuView is the file/folder context menu: the shared contextMenuView,
+// anchored at the right-clicked row. A negative anchor (a click above the
+// card's origin) falls back to the card's inset instead of the edge.
 func (a *App) treeMenuView(gtx C) D {
 	if !a.treeMenu || a.treeMenuPath == "" {
 		return D{}
 	}
-	entries := a.treeMenuEntries()
-	if len(entries) == 0 {
-		return D{}
-	}
-	w := gtx.Dp(unit.Dp(180))
-	rowH := gtx.Dp(unit.Dp(27))
-	h := len(entries)*rowH + gtx.Dp(unit.Dp(8))
-	// Anchor the popup at the row the user right-clicked and keep it inside the
-	// sidebar; the old fixed (20, 50) position made it look detached from the
-	// selected file/folder.
-	x := a.treeMenuX
-	y := a.treeMenuY
+	x, y := a.treeMenuX, a.treeMenuY
 	if x < 0 {
 		x = gtx.Dp(unit.Dp(8))
 	}
 	if y < 0 {
 		y = gtx.Dp(unit.Dp(8))
 	}
-	maxX := gtx.Constraints.Max.X
-	if maxX > 0 && x+w > maxX-gtx.Dp(unit.Dp(4)) {
-		x = maxX - w - gtx.Dp(unit.Dp(4))
-	}
-	if x < 0 {
-		x = 0
-	}
-	if maxY := gtx.Constraints.Max.Y; y+h > maxY-gtx.Dp(unit.Dp(4)) {
-		y = maxY - h - gtx.Dp(unit.Dp(4))
-	}
-	if y < 0 {
-		y = 0
-	}
-	content := func(gtx C) D {
-		return layout.Flex{Axis: layout.Vertical}.Layout(gtx,
-			layout.Rigid(func(gtx C) D { return D{Size: image.Pt(0, gtx.Dp(unit.Dp(4)))} }),
-			layout.Rigid(func(gtx C) D {
-				return layout.Flex{Axis: layout.Vertical}.Layout(gtx,
-					treeMenuChildren(a, entries, rowH)...,
-				)
-			}),
-		)
-	}
-	d := offset(gtx, image.Pt(x, y), func(gtx C) D {
-		gtx.Constraints = layout.Exact(image.Pt(w, h))
-		return a.card(gtx, content, layout.UniformInset(0), unit.Dp(9), a.ui.Surface, a.ui.LineSoft)
-	})
-	return d
-}
-
-func treeMenuChildren(a *App, entries []struct {
-	id, label string
-	run       func()
-}, rowH int) []layout.FlexChild {
-	out := make([]layout.FlexChild, 0, len(entries))
-	for _, entry := range entries {
-		entry := entry
-		out = append(out, layout.Rigid(func(gtx C) D {
-			gtx.Constraints = layout.Exact(image.Pt(gtx.Constraints.Max.X, rowH))
-			clk := a.overlayAction(entry.id)
-			return clickable(gtx, clk, pointer.CursorPointer, func(gtx C) D {
-				if clickedState(clk) {
-					a.treeMenu = false
-					entry.run()
-					return D{Size: image.Pt(gtx.Constraints.Max.X, rowH)}
-				}
-				if clk.Hovered() {
-					fillMax(gtx, a.ui.Surface3)
-				}
-				return layout.Inset{Left: unit.Dp(10), Right: unit.Dp(8)}.Layout(gtx, func(gtx C) D {
-					return layout.Flex{Axis: layout.Horizontal, Alignment: layout.Middle}.Layout(gtx,
-						layout.Rigid(func(gtx C) D { return a.txt(entry.label, 10.5, a.ui.Text, 500).Layout(gtx) }),
-					)
-				})
-			})
-		}))
-	}
-	return out
+	return a.contextMenuView(gtx, a.treeMenuEntries(), x, y)
 }
 
 func (a *App) openTreePrompt(kind, parent, oldPath string) {
@@ -220,7 +150,7 @@ func (a *App) openTreePrompt(kind, parent, oldPath string) {
 		a.status = "请先打开工作区"
 		return
 	}
-	if !a.pathInsideRoot(parent) {
+	if !a.pathInsideRootResolved(parent) {
 		a.status = "目标位置不在工作区内"
 		return
 	}
@@ -292,18 +222,18 @@ func (a *App) applyTreePrompt() {
 		return
 	}
 	parent := a.treePromptParent
-	if !a.pathInsideRoot(parent) {
+	if !a.pathInsideRootResolved(parent) {
 		a.status = "目标位置不在工作区内"
 		return
 	}
 	target := filepath.Join(parent, name)
-	if !a.pathInsideRoot(target) {
+	if !a.pathInsideRootResolved(target) {
 		a.status = "目标位置不在工作区内"
 		return
 	}
 	if a.treePromptKind == "rename" {
 		oldPath := a.treePromptOld
-		if oldPath == "" || !a.pathInsideRoot(oldPath) {
+		if oldPath == "" || !a.pathInsideRootResolved(oldPath) {
 			a.status = "原路径无效"
 			return
 		}
@@ -372,7 +302,7 @@ func (a *App) openTreeDelete(path string) {
 	a.treeConfirm = false
 	a.treeConfirmPath = ""
 	a.treeConfirmDir = false
-	if path == "" || !a.pathInsideRoot(path) || strings.EqualFold(path, a.root) {
+	if path == "" || !a.pathInsideRootResolved(path) || strings.EqualFold(path, a.root) {
 		a.status = "不能删除工作区根目录"
 		return
 	}
@@ -448,7 +378,7 @@ func (a *App) treeDialogButton(gtx C, label, id string, run func()) D {
 
 func (a *App) applyTreeDelete() {
 	path := a.treeConfirmPath
-	if path == "" || !a.pathInsideRoot(path) || strings.EqualFold(path, a.root) {
+	if path == "" || !a.pathInsideRootResolved(path) || strings.EqualFold(path, a.root) {
 		a.status = "不能删除工作区根目录"
 		a.treeConfirm = false
 		return
@@ -564,6 +494,42 @@ func (a *App) pathInsideRoot(path string) bool {
 	return rel == "." || (rel != ".." && !strings.HasPrefix(rel, ".."+string(filepath.Separator)))
 }
 
+// pathInsideRootResolved is pathInsideRoot with symlinks resolved on both
+// sides: a link inside the workspace must not redirect an operation to a file
+// outside it. Paths whose parent cannot be resolved are rejected, because the
+// operation would fail anyway.
+func (a *App) pathInsideRootResolved(path string) bool {
+	if !a.pathInsideRoot(path) {
+		return false
+	}
+	root, err := filepath.EvalSymlinks(a.root)
+	if err != nil {
+		return false
+	}
+	target := path
+	if resolved, err := filepath.EvalSymlinks(path); err == nil {
+		target = resolved
+	} else {
+		dir, derr := filepath.EvalSymlinks(filepath.Dir(path))
+		if derr != nil {
+			return false
+		}
+		target = filepath.Join(dir, filepath.Base(path))
+	}
+	rel, err := filepath.Rel(root, target)
+	if err != nil {
+		return false
+	}
+	return rel == "." || (rel != ".." && !strings.HasPrefix(rel, ".."+string(filepath.Separator)))
+}
+
+// isNetworkPath reports a UNC path. Opening one makes Windows authenticate to
+// the remote share, so callers that act on a server- or document-supplied path
+// must refuse it.
+func isNetworkPath(path string) bool {
+	return strings.HasPrefix(path, `\\`) || strings.HasPrefix(path, "//")
+}
+
 func validTreeName(name string) bool {
 	name = strings.TrimSpace(name)
 	if name == "" || name == "." || name == ".." {
@@ -578,7 +544,26 @@ func validTreeName(name string) bool {
 	if strings.HasSuffix(name, ".") || strings.HasSuffix(name, " ") {
 		return false
 	}
+	if isReservedDeviceName(name) {
+		return false
+	}
 	return true
+}
+
+// isReservedDeviceName reports the Windows device names that resolve to a
+// device instead of a file in every directory, with or without an extension.
+func isReservedDeviceName(name string) bool {
+	base := name
+	if i := strings.IndexByte(base, '.'); i > 0 {
+		base = base[:i]
+	}
+	switch strings.ToUpper(strings.TrimSpace(base)) {
+	case "CON", "PRN", "AUX", "NUL",
+		"COM1", "COM2", "COM3", "COM4", "COM5", "COM6", "COM7", "COM8", "COM9",
+		"LPT1", "LPT2", "LPT3", "LPT4", "LPT5", "LPT6", "LPT7", "LPT8", "LPT9":
+		return true
+	}
+	return false
 }
 
 func (a *App) closeTreeSubOverlays() {

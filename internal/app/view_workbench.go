@@ -9,7 +9,6 @@ import (
 	"strings"
 	"time"
 
-	"gioui.org/f32"
 	"gioui.org/font"
 	"gioui.org/io/event"
 	"gioui.org/io/pointer"
@@ -18,6 +17,7 @@ import (
 	"gioui.org/op/clip"
 	"gioui.org/op/paint"
 	"gioui.org/unit"
+	"gioui.org/widget/material"
 
 	"lumen/internal/lsp"
 )
@@ -45,13 +45,30 @@ func (a *App) toggleSidebar(tab int) {
 }
 
 // workbenchColumn is the VSCode-style workbench: title bar, activity bar,
-// sidebar, editor column and status bar.
+// sidebar, editor column and status bar. On compact windows the sidebar is
+// presented as an overlay drawer so the editor keeps the full width.
+// workbenchColumn is the floating-island workbench: title bar, activity rail,
+// sidebar card, editor card and the status band. On compact windows the
+// sidebar is an overlay drawer so the editor keeps the full width.
 func (a *App) workbenchColumn(gtx C) D {
 	sz := gtx.Constraints.Max
 	gtx.Constraints = layout.Exact(sz)
+	mode := a.mode(gtx)
+	a.layoutCompact = mode.Compact
 	return layout.Flex{Axis: layout.Vertical}.Layout(gtx,
 		layout.Rigid(func(gtx C) D { return a.header(gtx) }),
 		layout.Flexed(1, func(gtx C) D {
+			if mode.Compact {
+				return layout.Stack{Alignment: layout.NW}.Layout(gtx,
+					layout.Stacked(func(gtx C) D {
+						return layout.Flex{Axis: layout.Horizontal}.Layout(gtx,
+							layout.Rigid(func(gtx C) D { return a.activityBar(gtx) }),
+							layout.Flexed(1, func(gtx C) D { return a.editorColumn(gtx) }),
+						)
+					}),
+					layout.Stacked(func(gtx C) D { return a.compactSidebar(gtx) }),
+				)
+			}
 			return layout.Flex{Axis: layout.Horizontal}.Layout(gtx,
 				layout.Rigid(func(gtx C) D { return a.activityBar(gtx) }),
 				layout.Rigid(func(gtx C) D {
@@ -67,10 +84,102 @@ func (a *App) workbenchColumn(gtx C) D {
 	)
 }
 
+// compactSidebar draws the overlay sidebar used below breakpointCompactDp. A
+// translucent scrim covers the editor (clicking it dismisses the drawer) while
+// the activity bar stays uncovered so section switches keep working.
+// compactSidebar draws the overlay sidebar used below breakpointCompactDp: a
+// translucent scrim over the editor plus a floating sidebar card anchored
+// after the activity rail. The rail stays uncovered so switching sections or
+// toggling the sidebar closed keeps working without dismissing the drawer.
+func (a *App) compactSidebar(gtx C) D {
+	sz := gtx.Constraints.Max
+	if !a.showSidebar {
+		return D{Size: sz}
+	}
+	actW := gtx.Dp(activityBarWidth)
+	pxPerDp := gtx.Metric.PxPerDp
+	if pxPerDp <= 0 {
+		pxPerDp = 1
+	}
+	winDp := int(float32(sz.X) / pxPerDp)
+	drawerDp := compactSidebarWidth(a.settings.SidebarWidth, winDp)
+	drawerPx := gtx.Dp(unit.Dp(float32(drawerDp)))
+	drawer, scrim := sidebarOverlayRect(image.Rect(0, 0, sz.X, sz.Y), actW, drawerPx)
+
+	// Inset the floating card from the rail and canvas edges; the scrim then
+	// starts at the card's right edge.
+	padL, padT, padB, padR := gtx.Dp(unit.Dp(2)), gtx.Dp(unit.Dp(2)), gtx.Dp(unit.Dp(4)), gtx.Dp(unit.Dp(6))
+	card := image.Rect(drawer.Min.X+padL, drawer.Min.Y+padT, drawer.Max.X-padR, drawer.Max.Y-padB)
+	if card.Dx() < 140 {
+		card = image.Rect(drawer.Min.X+padL, drawer.Min.Y+padT, drawer.Max.X, drawer.Max.Y-padB)
+	}
+	drawer = card
+	if drawer.Max.X < sz.X {
+		scrim = image.Rect(drawer.Max.X, scrim.Min.Y, sz.X, scrim.Max.Y)
+	}
+
+	scrimLayout := func(gtx C) {
+		if scrim.Dx() <= 0 || scrim.Dy() <= 0 {
+			return
+		}
+		clk := a.overlayAction("sidebar.scrim")
+		off := op.Offset(scrim.Min).Push(gtx.Ops)
+		defer off.Pop()
+		gtx.Constraints = layout.Exact(scrim.Size())
+		clickable(gtx, clk, pointer.CursorPointer, func(gtx C) D {
+			if clickedState(clk) {
+				a.showSidebar = false
+			}
+			fillMax(gtx, withAlpha(uiScrim(a.ui), 132))
+			return D{Size: gtx.Constraints.Max}
+		})
+	}
+	paneLayout := func(gtx C) {
+		off := op.Offset(drawer.Min).Push(gtx.Ops)
+		defer off.Pop()
+		gtx.Constraints = layout.Exact(drawer.Size())
+		a.sidebarPane(gtx, drawer.Dx(), false)
+	}
+	return layout.Stack{Alignment: layout.NW}.Layout(gtx,
+		layout.Stacked(func(gtx C) D { scrimLayout(gtx); return D{Size: sz} }),
+		layout.Stacked(func(gtx C) D { paneLayout(gtx); return D{Size: sz} }),
+	)
+}
+
+// uiScrim is the base colour of overlay scrims: deep ink for the dark theme,
+// a slate for the light theme.
+func uiScrim(ui UI) color.NRGBA {
+	if ui.Bg.R > 180 {
+		return color.NRGBA{R: 0x1a, G: 0x24, B: 0x38, A: 0xff}
+	}
+	return color.NRGBA{R: 0x02, G: 0x04, B: 0x0a, A: 0xff}
+}
+
+// editorColumn lays out the editor as a floating island card: rounded corners,
+// ambient shadow, hairline border, with the bottom drawer nested inside the
+// same card so the editor and its problems/terminal share one surface.
 func (a *App) editorColumn(gtx C) D {
 	a.ensureGroups()
 	a.syncGroups()
 	a.releaseInactiveLayouts()
+	full := gtx.Constraints.Max
+	if full.X < 48 || full.Y < 48 {
+		return D{Size: full}
+	}
+	padR := gtx.Dp(islandPad)
+	padT := gtx.Dp(unit.Dp(2))
+	padB := gtx.Dp(unit.Dp(4))
+	card := image.Rect(0, padT, full.X-padR, full.Y-padB)
+	if card.Dx() <= 0 || card.Dy() <= 0 {
+		return D{Size: full}
+	}
+	radius := float32(gtx.Dp(radiusLg))
+	a.island(gtx, card, radius, a.ui.Bg, a.ui.LineSoft, true)
+	clipStack := clip.UniformRRect(card, int(radius)).Push(gtx.Ops)
+	defer clipStack.Pop()
+	off := op.Offset(card.Min).Push(gtx.Ops)
+	defer off.Pop()
+	gtx.Constraints = layout.Exact(card.Size())
 	return layout.Flex{Axis: layout.Vertical}.Layout(gtx,
 		layout.Flexed(1, func(gtx C) D { return a.groupsView(gtx) }),
 		layout.Rigid(func(gtx C) D {
@@ -87,7 +196,7 @@ func (a *App) groupsView(gtx C) D {
 		return a.groupView(gtx, 0)
 	}
 	axis := layout.Horizontal
-	if a.splitVertical {
+	if splitAxisFor(a.splitVertical, a.mode(gtx).WidthDp) {
 		axis = layout.Vertical
 	}
 	children := make([]layout.FlexChild, 0, len(a.groups)*2)
@@ -96,11 +205,14 @@ func (a *App) groupsView(gtx C) D {
 			children = append(children, layout.Rigid(func(gtx C) D {
 				w, h := gtx.Dp(unit.Dp(1)), gtx.Dp(unit.Dp(1))
 				if axis == layout.Horizontal {
-					gtx.Constraints = layout.Exact(image.Pt(w, gtx.Constraints.Max.Y))
+					gtx.Constraints = layout.Exact(image.Pt(w+8, gtx.Constraints.Max.Y))
+					fillMax(gtx, a.ui.Bg)
+					fillRRect(gtx, image.Rect(4, 12, 5, gtx.Constraints.Max.Y-12), a.ui.LineSoft, 0)
 				} else {
 					gtx.Constraints = layout.Exact(image.Pt(gtx.Constraints.Max.X, h))
+					fillMax(gtx, a.ui.Bg)
+					paint.FillShape(gtx.Ops, a.ui.LineSoft, clip.Rect{Min: image.Pt(12, 0), Max: image.Pt(gtx.Constraints.Max.X-12, h)}.Op())
 				}
-				fillMax(gtx, a.ui.LineSoft)
 				return D{Size: gtx.Constraints.Max}
 			}))
 		}
@@ -294,11 +406,10 @@ func (a *App) breadcrumbsFor(gtx C, tab *Tab, closable bool) D {
 	if tab == nil {
 		return D{}
 	}
-	h := gtx.Dp(unit.Dp(26))
+	h := gtx.Dp(breadcrumbHeight)
 	width := gtx.Constraints.Max.X
 	gtx.Constraints = layout.Exact(image.Pt(width, h))
 	fillMax(gtx, a.ui.Bg)
-	paint.FillShape(gtx.Ops, a.ui.LineSoft, clip.Rect{Min: image.Pt(0, h-1), Max: image.Pt(width, h)}.Op())
 
 	a.refreshSymbolBreadcrumbs(tab)
 	type crumb struct {
@@ -325,27 +436,37 @@ func (a *App) breadcrumbsFor(gtx C, tab *Tab, closable bool) D {
 			crumbs = append(crumbs, crumb{label: sym.Name, pos: &pos})
 		}
 	}
-	if len(crumbs) > 5 {
-		crumbs = append([]crumb{{label: "…"}}, crumbs[len(crumbs)-4:]...)
+	// Keep the trail short enough that the trailing Go action buttons always
+	// fit; compact panes drop more ancestors.
+	maxCrumbs := 5
+	if a.layoutCompact {
+		maxCrumbs = 3
 	}
-	children := make([]layout.FlexChild, 0, len(crumbs)*2)
+	if len(crumbs) > maxCrumbs {
+		crumbs = append([]crumb{{label: "…"}}, crumbs[len(crumbs)-(maxCrumbs-1):]...)
+	}
+	children := make([]layout.FlexChild, 0, len(crumbs)*2+4)
 	for i, c := range crumbs {
 		c := c
 		if i > 0 {
 			children = append(children, layout.Rigid(func(gtx C) D {
-				return layout.Inset{Left: unit.Dp(5), Right: unit.Dp(5)}.Layout(gtx,
-					a.txt("›", 10, a.ui.TextFaint, 400).Layout)
+				return layout.Inset{Left: unit.Dp(3), Right: unit.Dp(3)}.Layout(gtx, func(gtx C) D {
+					d := gtx.Dp(unit.Dp(11))
+					gtx.Constraints = layout.Exact(image.Pt(d, d))
+					a.drawIcon(gtx, icoChevronRight, image.Pt(d, d), withAlpha(a.ui.TextFaint, 190))
+					return D{Size: image.Pt(d, d)}
+				})
 			}))
 		}
 		last := i == len(crumbs)-1
 		col := a.ui.TextFaint
 		weight := font.Weight(400)
 		if last {
-			col = a.ui.TextDim
+			col = a.ui.Text
 			weight = 500
 		}
 		draw := func(gtx C, col color.NRGBA) D {
-			l := a.txt(c.label, 10.5, col, weight)
+			l := a.txt(c.label, textSmall, col, weight)
 			l.MaxLines = 1
 			return l.Layout(gtx)
 		}
@@ -355,7 +476,7 @@ func (a *App) breadcrumbsFor(gtx C, tab *Tab, closable bool) D {
 			}))
 			continue
 		}
-		clk := a.ensurePalClick(4000 + i)
+		clk := a.overlayAction("crumb." + itoa(a.renderingGroup) + "." + itoa(i))
 		children = append(children, layout.Rigid(func(gtx C) D {
 			return clickable(gtx, clk, pointer.CursorPointer, func(gtx C) D {
 				if clickedState(clk) {
@@ -374,9 +495,18 @@ func (a *App) breadcrumbsFor(gtx C, tab *Tab, closable bool) D {
 			})
 		}))
 	}
-	if closable {
+	// The right edge of the breadcrumb row hosts contextual Go actions
+	// (run/test the active package) and, for split panes, the close-pane button.
+	if actions := a.editorGoActions(gtx, tab); actions != nil {
 		children = append(children,
 			layout.Flexed(1, flexFill),
+			layout.Rigid(actions),
+		)
+	} else if closable {
+		children = append(children, layout.Flexed(1, flexFill))
+	}
+	if closable {
+		children = append(children,
 			layout.Rigid(func(gtx C) D {
 				groupID := a.renderingGroup
 				clk := a.overlayAction("group.close." + itoa(groupID))
@@ -387,50 +517,154 @@ func (a *App) breadcrumbsFor(gtx C, tab *Tab, closable bool) D {
 						// index a stale group and panic.
 						a.post(func() { a.closeGroup(groupID) })
 					}
+					sz := image.Pt(gtx.Dp(unit.Dp(24)), gtx.Dp(unit.Dp(24)))
+					gtx.Constraints = layout.Exact(sz)
+					if clk.Hovered() {
+						fillRRect(gtx, image.Rect(0, 0, sz.X, sz.Y), a.ui.Hover, float32(gtx.Dp(unit.Dp(7))))
+					}
 					col := a.ui.TextFaint
 					if clk.Hovered() {
 						col = a.ui.Text
 					}
-					return layout.Inset{Left: unit.Dp(4), Right: unit.Dp(4), Top: unit.Dp(4), Bottom: unit.Dp(4)}.Layout(gtx,
-						a.txt("×", 12, col, 500).Layout)
+					d := gtx.Dp(unit.Dp(12))
+					off := op.Offset(image.Pt((sz.X-d)/2, (sz.Y-d)/2)).Push(gtx.Ops)
+					a.drawIcon(gtx, icoX, image.Pt(d, d), col)
+					off.Pop()
+					return D{Size: sz}
 				})
 			}),
 		)
 	}
-	return layout.Inset{Left: unit.Dp(14), Right: unit.Dp(12)}.Layout(gtx, func(gtx C) D {
+	return layout.Inset{Left: unit.Dp(14), Right: unit.Dp(10)}.Layout(gtx, func(gtx C) D {
 		return layout.Flex{Axis: layout.Horizontal, Alignment: layout.Middle}.Layout(gtx, children...)
 	})
 }
+
+// editorGoActions returns the contextual run/test buttons for a Go tab, or nil
+// for files that are not runnable Go sources.
+// editorGoActions returns the contextual run/test buttons for a Go tab, or nil
+// for files that are not runnable Go sources.
+func (a *App) editorGoActions(gtx C, tab *Tab) layout.Widget {
+	if tab == nil || tab.Editor == nil || tab.Preview || tab.Large != nil || !isGoSource(tab.Path) {
+		return nil
+	}
+	iconOnly := a.layoutCompact
+	return func(gtx C) D {
+		return layout.Flex{Axis: layout.Horizontal, Alignment: layout.Middle}.Layout(gtx,
+			layout.Rigid(func(gtx C) D {
+				return a.goActionButton(gtx, "editor.run", "运行", true, iconOnly, func() { a.runCurrentPackage() })
+			}),
+			layout.Rigid(func(gtx C) D { return D{Size: image.Pt(gtx.Dp(unit.Dp(6)), 0)} }),
+			layout.Rigid(func(gtx C) D {
+				return a.goActionButton(gtx, "editor.test", "测试", false, iconOnly, func() { a.testCurrentPackage() })
+			}),
+			layout.Rigid(func(gtx C) D { return D{Size: image.Pt(gtx.Dp(unit.Dp(2)), 0)} }),
+		)
+	}
+}
+
+// goActionButton is the compact pill used for contextual Go actions. The
+// primary action uses the accent tint; the secondary uses a neutral surface.
+// goActionButton is the pill action used for contextual Go actions. Primary
+// actions wear the brand gradient with a soft glow; secondary actions use a
+// neutral surface pill.
+func (a *App) goActionButton(gtx C, id, label string, primary, iconOnly bool, fn func()) D {
+	// Split panes render the same tab buttons in parallel; a bare id would
+	// make every pane share one Clickable and route clicks to the wrong pane.
+	clk := a.overlayAction(id + "@g" + itoa(a.renderingGroup))
+	return clickable(gtx, clk, pointer.CursorPointer, func(gtx C) D {
+		if clickedState(clk) && fn != nil {
+			// Running a package mutates tabs/drawer state; defer to the next
+			// UI task so the layout pass stays side-effect free.
+			a.post(fn)
+		}
+		hh := gtx.Dp(unit.Dp(24))
+		from, to, fg, border := a.ui.Surface2, a.ui.Surface2, a.ui.TextDim, a.ui.LineSoft
+		if primary {
+			from, to, fg, border = a.ui.GradFrom, a.ui.GradTo, a.ui.OnAccent, color.NRGBA{}
+		}
+		if clk.Hovered() {
+			if primary {
+				from, to = a.ui.GradHoverFrom, a.ui.GradHoverTo
+			} else {
+				from, to, fg, border = a.ui.Surface3, a.ui.Surface3, a.ui.Text, a.ui.Line
+			}
+		}
+		macro := op.Record(gtx.Ops)
+		inner := layout.Inset{Left: unit.Dp(6), Right: unit.Dp(6)}.Layout(gtx, func(gtx C) D {
+			gtx.Constraints.Min.Y = hh
+			gtx.Constraints.Max.Y = hh
+			return layout.Flex{Axis: layout.Horizontal, Alignment: layout.Middle}.Layout(gtx,
+				layout.Rigid(func(gtx C) D {
+					d := gtx.Dp(unit.Dp(11))
+					gtx.Constraints = layout.Exact(image.Pt(d, d))
+					if primary {
+						a.drawIcon(gtx, icoPlay, image.Pt(d, d), fg)
+					} else {
+						a.drawIcon(gtx, icoCheckCircle, image.Pt(d, d), fg)
+					}
+					return D{Size: image.Pt(d, d)}
+				}),
+				layout.Rigid(func(gtx C) D {
+					if iconOnly {
+						return D{}
+					}
+					return layout.Inset{Left: unit.Dp(5), Right: unit.Dp(4)}.Layout(gtx, func(gtx C) D {
+						return a.txt(label, textTiny, fg, 600).Layout(gtx)
+					})
+				}),
+			)
+		})
+		call := macro.Stop()
+		sz := image.Pt(inner.Size.X, hh)
+		gtx.Constraints = layout.Exact(sz)
+		radius := float32(sz.Y) / 2
+		if primary {
+			if clk.Hovered() {
+				fillGlow(gtx, image.Rect(1, 2, sz.X-1, sz.Y-2), radius, a.ui.Accent, 3, 0.35)
+			}
+			fillGradientRRect(gtx, image.Rect(0, 0, sz.X, sz.Y), radius, from, to, true)
+		} else {
+			fillRRect(gtx, image.Rect(0, 0, sz.X, sz.Y), from, radius)
+			if border.A != 0 {
+				strokeRRect(gtx, image.Rect(0, 0, sz.X, sz.Y), border, radius)
+			}
+		}
+		off := op.Offset(image.Pt(0, (sz.Y-inner.Size.Y)/2)).Push(gtx.Ops)
+		call.Add(gtx.Ops)
+		off.Pop()
+		return D{Size: sz}
+	})
+}
+
+// drawCheckIcon paints a small check glyph (used by the "test" action).
 
 // --- activity bar ---------------------------------------------------------
 
 func (a *App) activityBar(gtx C) D {
 	a.tipText = ""
-	w := gtx.Dp(unit.Dp(48))
+	w := gtx.Dp(activityBarWidth)
 	h := gtx.Constraints.Max.Y
 	gtx.Constraints = layout.Exact(image.Pt(w, h))
-	fillMax(gtx, a.ui.BgDeep)
-	paint.FillShape(gtx.Ops, a.ui.LineSoft, clip.Rect{Min: image.Pt(w-1, 0), Max: image.Pt(w, h)}.Op())
-
 	_, _, _, changes, _ := a.gitSnapshot()
 	changeCount := len(changes)
-
 	return layout.Flex{Axis: layout.Vertical}.Layout(gtx,
+		layout.Rigid(func(gtx C) D { return D{Size: image.Pt(w, gtx.Dp(unit.Dp(6)))} }),
 		layout.Rigid(func(gtx C) D {
-			return a.activityButton(gtx, "activity.explorer", 0, a.drawTreeIcon, 0, color.NRGBA{})
+			return a.activityButton(gtx, "activity.explorer", 0, a.iconFunc(icoExplorer), 0, color.NRGBA{})
 		}),
 		layout.Rigid(func(gtx C) D {
-			return a.activityButton(gtx, "activity.search", 1, a.drawSearchIcon, 0, color.NRGBA{})
+			return a.activityButton(gtx, "activity.search", 1, a.iconFunc(icoSearch), 0, color.NRGBA{})
 		}),
 		layout.Rigid(func(gtx C) D {
-			return a.activityButton(gtx, "activity.scm", 2, a.drawGitIcon, changeCount, a.ui.Accent)
+			return a.activityButton(gtx, "activity.scm", 2, a.iconFunc(icoGit), changeCount, a.ui.Accent)
 		}),
 		layout.Rigid(func(gtx C) D {
-			return a.activityButton(gtx, "activity.debug", 3, a.drawRunIcon, 0, color.NRGBA{})
+			return a.activityButton(gtx, "activity.debug", 3, a.iconFunc(icoDebug), 0, color.NRGBA{})
 		}),
 		layout.Flexed(1, flexFill),
 		layout.Rigid(func(gtx C) D {
-			return a.activityIconButton(gtx, "activity.settings", a.drawGearIcon, a.openSettingsPanel)
+			return a.activityIconButton(gtx, "activity.settings", a.iconFunc(icoSliders), a.openSettingsPanel)
 		}),
 		layout.Rigid(func(gtx C) D { return D{Size: image.Pt(w, gtx.Dp(unit.Dp(8)))} }),
 	)
@@ -442,7 +676,7 @@ func (a *App) activityButton(gtx C, id string, tab int, draw func(C, image.Point
 		if clickedState(clk) {
 			a.toggleSidebar(tab)
 		}
-		sz := image.Pt(gtx.Constraints.Max.X, gtx.Dp(unit.Dp(48)))
+		sz := image.Pt(gtx.Constraints.Max.X, gtx.Dp(activityRowH))
 		gtx.Constraints = layout.Exact(sz)
 		selected := a.showSidebar && a.sidebarTab == tab
 		if clk.Hovered() {
@@ -452,16 +686,21 @@ func (a *App) activityButton(gtx C, id string, tab int, draw func(C, image.Point
 				a.tipTab = tab
 			}
 		}
-		if selected {
-			fillMax(gtx, a.ui.Surface2)
-		} else if clk.Hovered() {
-			fillMax(gtx, a.ui.Surface3)
-		}
-		if selected {
-			paint.FillShape(gtx.Ops, a.ui.Accent, clip.Rect{Min: image.Pt(0, 0), Max: image.Pt(gtx.Dp(unit.Dp(2)), sz.Y)}.Op())
+		tsz := gtx.Dp(unit.Dp(38))
+		tile := image.Rect((sz.X-tsz)/2, (sz.Y-tsz)/2, (sz.X+tsz)/2, (sz.Y+tsz)/2)
+		radius := float32(gtx.Dp(unit.Dp(12)))
+		switch {
+		case selected:
+			fillRRect(gtx, tile, a.ui.AccentSoft, radius)
+			strokeRRect(gtx, tile, a.ui.AccentLine, radius)
+		case clk.Hovered():
+			fillRRect(gtx, tile, a.ui.Surface, radius)
+			strokeRRect(gtx, tile, a.ui.LineSoft, radius)
 		}
 		col := a.ui.TextFaint
 		if selected {
+			col = a.ui.Accent
+		} else if clk.Hovered() {
 			col = a.ui.Text
 		}
 		d := gtx.Dp(unit.Dp(20))
@@ -469,13 +708,39 @@ func (a *App) activityButton(gtx C, id string, tab int, draw func(C, image.Point
 		draw(gtx, image.Pt(d, d), col)
 		off.Pop()
 		if badge > 0 {
-			d := gtx.Dp(unit.Dp(7))
-			x := (sz.X+d)/2 + gtx.Dp(unit.Dp(3))
-			y := (sz.Y-d)/2 - gtx.Dp(unit.Dp(4))
-			paint.FillShape(gtx.Ops, badgeCol, clip.Ellipse{Min: image.Pt(x, y), Max: image.Pt(x+d, y+d)}.Op(gtx.Ops))
+			a.activityBadge(gtx, sz, badge)
 		}
 		return D{Size: sz}
 	})
+}
+
+// activityBadge paints the numeric change counter over an activity-bar icon.
+func (a *App) activityBadge(gtx C, sz image.Point, count int) {
+	label := itoa(count)
+	if count > 99 {
+		label = "99+"
+	}
+	measure := gtx
+	measure.Constraints.Min = image.Point{}
+	macro := op.Record(gtx.Ops)
+	dims := a.txt(label, unit.Sp(8.5), a.ui.BgDeep, 700).Layout(measure)
+	call := macro.Stop()
+	bh := gtx.Dp(unit.Dp(14))
+	bw := max(dims.Size.X+gtx.Dp(unit.Dp(6)), bh)
+	x := min(sz.X/2+gtx.Dp(unit.Dp(1)), sz.X-bw-gtx.Dp(unit.Dp(2)))
+	y := sz.Y/2 - gtx.Dp(unit.Dp(17))
+	if x < 0 {
+		x = 0
+	}
+	if y < 0 {
+		y = 0
+	}
+	off := op.Offset(image.Pt(x, y)).Push(gtx.Ops)
+	fillRRect(gtx, image.Rect(0, 0, bw, bh), a.ui.Accent, float32(bh)/2)
+	inner := op.Offset(image.Pt((bw-dims.Size.X)/2, (bh-dims.Size.Y)/2)).Push(gtx.Ops)
+	call.Add(gtx.Ops)
+	inner.Pop()
+	off.Pop()
 }
 
 func (a *App) activityIconButton(gtx C, id string, draw func(C, image.Point, color.NRGBA), fn func()) D {
@@ -484,14 +749,22 @@ func (a *App) activityIconButton(gtx C, id string, draw func(C, image.Point, col
 		if clickedState(clk) {
 			fn()
 		}
-		sz := image.Pt(gtx.Constraints.Max.X, gtx.Dp(unit.Dp(48)))
+		sz := image.Pt(gtx.Constraints.Max.X, gtx.Dp(activityRowH))
 		gtx.Constraints = layout.Exact(sz)
+		tsz := gtx.Dp(unit.Dp(38))
+		tile := image.Rect((sz.X-tsz)/2, (sz.Y-tsz)/2, (sz.X+tsz)/2, (sz.Y+tsz)/2)
+		radius := float32(gtx.Dp(unit.Dp(12)))
 		if clk.Hovered() {
-			fillMax(gtx, a.ui.Surface3)
+			fillRRect(gtx, tile, a.ui.Surface, radius)
+			strokeRRect(gtx, tile, a.ui.LineSoft, radius)
 		}
-		d := gtx.Dp(unit.Dp(18))
+		col := a.ui.TextFaint
+		if clk.Hovered() {
+			col = a.ui.Text
+		}
+		d := gtx.Dp(unit.Dp(19))
 		off := op.Offset(image.Pt((sz.X-d)/2, (sz.Y-d)/2)).Push(gtx.Ops)
-		draw(gtx, image.Pt(d, d), a.ui.TextFaint)
+		draw(gtx, image.Pt(d, d), col)
 		off.Pop()
 		return D{Size: sz}
 	})
@@ -500,9 +773,10 @@ func (a *App) activityIconButton(gtx C, id string, draw func(C, image.Point, col
 // --- sidebar --------------------------------------------------------------
 
 func (a *App) sidebar(gtx C) D {
+	gapPx := gtx.Dp(islandGap)
 	w := gtx.Dp(unit.Dp(a.settings.SidebarWidth))
-	minW := gtx.Dp(unit.Dp(180))
-	maxW := gtx.Constraints.Max.X - gtx.Dp(unit.Dp(360))
+	minW := gtx.Dp(unit.Dp(190))
+	maxW := gtx.Constraints.Max.X - gtx.Dp(unit.Dp(360)) - gapPx
 	if maxW < minW {
 		maxW = minW
 	}
@@ -514,10 +788,10 @@ func (a *App) sidebar(gtx C) D {
 	}
 	h := gtx.Constraints.Max.Y
 
-	// A thin right edge resizes the sidebar. The drag is processed before the
-	// final width is committed so the editor reflows in the same frame.
-	handleW := max(4, gtx.Dp(unit.Dp(4)))
-	handle := image.Rect(w-handleW/2, 0, w+handleW/2, h)
+	// A thin handle just right of the card resizes the sidebar. The drag is
+	// processed before the final width is committed so the editor reflows in
+	// the same frame.
+	handle := image.Rect(w-4, 0, w+max(8, gtx.Dp(unit.Dp(10))), h)
 	func() {
 		defer clip.Rect(handle).Push(gtx.Ops).Pop()
 		event.Op(gtx.Ops, &a.sidebarResizeTag)
@@ -567,20 +841,47 @@ func (a *App) sidebar(gtx C) D {
 	if w > maxW {
 		w = maxW
 	}
+	d := a.sidebarPane(gtx, w, a.sidebarResizing)
+	d.Size.X += gapPx
+	return d
+}
 
+// sidebarPane paints the sidebar surface at an explicit width. It is shared by
+// the docked sidebar and the compact overlay drawer so both render the exact
+// same content, header and scroll behaviour.
+// sidebarPane paints the sidebar as a floating island card at an explicit
+// width. It is shared by the docked sidebar and the compact overlay drawer.
+func (a *App) sidebarPane(gtx C, w int, resizing bool) D {
+	h := gtx.Constraints.Max.Y
 	gtx.Constraints = layout.Exact(image.Pt(w, h))
-	fillMax(gtx, a.ui.Surface)
-	paint.FillShape(gtx.Ops, a.ui.Line, clip.Rect{Min: image.Pt(w-1, 0), Max: image.Pt(w, h)}.Op())
-	if a.sidebarResizing {
-		paint.FillShape(gtx.Ops, a.ui.Accent, clip.Rect{Min: image.Pt(w-1, 0), Max: image.Pt(w, h)}.Op())
+	padT := gtx.Dp(unit.Dp(2))
+	padB := gtx.Dp(unit.Dp(4))
+	card := image.Rect(0, padT, w, h-padB)
+	if card.Dx() <= 0 || card.Dy() <= 0 {
+		return D{Size: image.Pt(w, h)}
 	}
-	return a.sidebarContent(gtx)
+	radius := float32(gtx.Dp(radiusLg))
+	a.island(gtx, card, radius, a.ui.Surface, a.ui.LineSoft, true)
+	if resizing {
+		strokeRRect(gtx, card, a.ui.AccentLine, radius)
+	}
+	clipStack := clip.UniformRRect(card, int(radius)).Push(gtx.Ops)
+	a.contentSidebar(gtx, card)
+	clipStack.Pop()
+	return D{Size: image.Pt(w, h)}
+}
+
+// contentSidebar lays out the sidebar content inside an already-painted card.
+func (a *App) contentSidebar(gtx C, card image.Rectangle) {
+	gtx.Constraints = layout.Exact(card.Size())
+	off := op.Offset(card.Min).Push(gtx.Ops)
+	defer off.Pop()
+	a.sidebarContent(gtx)
 }
 
 func (a *App) sidebarContent(gtx C) D {
 	return layout.Flex{Axis: layout.Vertical}.Layout(gtx,
 		layout.Rigid(func(gtx C) D { return a.sidebarHeader(gtx) }),
-		layout.Rigid(func(gtx C) D { return a.hline(gtx, a.ui.LineSoft) }),
 		layout.Flexed(1, func(gtx C) D { return a.sidebarBody(gtx) }),
 	)
 }
@@ -599,44 +900,62 @@ func (a *App) sidebarTitle() string {
 }
 
 func (a *App) sidebarHeader(gtx C) D {
-	h := gtx.Dp(unit.Dp(36))
-	gtx.Constraints = layout.Exact(image.Pt(gtx.Constraints.Max.X, h))
+	h := gtx.Dp(sidebarHeaderH)
+	w := gtx.Constraints.Max.X
+	gtx.Constraints = layout.Exact(image.Pt(w, h))
 	children := []layout.FlexChild{
-		layout.Rigid(func(gtx C) D {
-			gtx.Constraints.Min.Y = 0
-			return layout.Inset{Left: unit.Dp(14)}.Layout(gtx,
-				a.txt(a.sidebarTitle(), 11, a.ui.TextDim, 600).Layout)
+		layout.Flexed(1, func(gtx C) D {
+			return layout.Inset{Left: unit.Dp(14)}.Layout(gtx, func(gtx C) D {
+				gtx.Constraints.Min.Y = h
+				return layout.Flex{Axis: layout.Horizontal, Alignment: layout.Middle}.Layout(gtx,
+					layout.Rigid(func(gtx C) D {
+						tw, th := gtx.Dp(unit.Dp(3)), gtx.Dp(unit.Dp(15))
+						gtx.Constraints = layout.Exact(image.Pt(tw, th))
+						fillGradientRRect(gtx, image.Rect(0, 0, tw, th), float32(tw)/2, a.ui.GradFrom, a.ui.GradTo, false)
+						return D{Size: image.Pt(tw, th)}
+					}),
+					layout.Rigid(func(gtx C) D { return D{Size: image.Pt(gtx.Dp(9), 0)} }),
+					layout.Rigid(func(gtx C) D {
+						return a.txt(a.sidebarTitle(), textBody, a.ui.Text, 600).Layout(gtx)
+					}),
+					layout.Rigid(func(gtx C) D {
+						if a.sidebarTab != 0 || a.root == "" || a.workspaceFileCount <= 0 {
+							return D{}
+						}
+						return layout.Inset{Left: unit.Dp(8)}.Layout(gtx, func(gtx C) D {
+							return a.countPill(gtx, itoa(a.workspaceFileCount), a.ui.TextDim, a.ui.Surface2)
+						})
+					}),
+				)
+			})
 		}),
-		layout.Flexed(1, flexFill),
 	}
 	gap := func() layout.FlexChild {
-		return layout.Rigid(func(gtx C) D { return D{Size: image.Pt(gtx.Dp(2), 0)} })
+		return layout.Rigid(func(gtx C) D { return D{Size: image.Pt(gtx.Dp(unit.Dp(1)), 0)} })
 	}
 	switch a.sidebarTab {
 	case 0:
 		children = append(children,
 			layout.Rigid(func(gtx C) D {
-				return a.sidebarIconAction(gtx, "sidebar.newfile", a.drawNewFileIcon, func() {
+				return a.sidebarIconAction(gtx, "sidebar.newfile", icoNewFile, func() {
 					a.openTreePrompt("file", a.root, "")
 				})
 			}),
 			gap(),
 			layout.Rigid(func(gtx C) D {
-				return a.sidebarIconAction(gtx, "sidebar.newdir", func(gtx C, sz image.Point, col color.NRGBA) {
-					a.drawFolderIcon(gtx, sz, col, false)
-				}, func() {
+				return a.sidebarIconAction(gtx, "sidebar.newdir", icoNewFolder, func() {
 					a.openTreePrompt("dir", a.root, "")
 				})
 			}),
 			gap(),
 			layout.Rigid(func(gtx C) D {
-				return a.sidebarIconAction(gtx, "sidebar.refresh", a.drawRefreshIcon, a.refreshExplorer)
+				return a.sidebarIconAction(gtx, "sidebar.refresh", icoRefresh, a.refreshExplorer)
 			}),
 		)
 	case 1:
 		children = append(children,
 			layout.Rigid(func(gtx C) D {
-				return a.sidebarIconAction(gtx, "sidebar.search.refresh", a.drawRefreshIcon, func() {
+				return a.sidebarIconAction(gtx, "sidebar.search.refresh", icoRefresh, func() {
 					a.scheduleSearch()
 				})
 			}),
@@ -644,80 +963,43 @@ func (a *App) sidebarHeader(gtx C) D {
 	case 2:
 		children = append(children,
 			layout.Rigid(func(gtx C) D {
-				return a.sidebarIconAction(gtx, "sidebar.scm.refresh", a.drawRefreshIcon, a.refreshGitStatus)
+				return a.sidebarIconAction(gtx, "sidebar.scm.refresh", icoRefresh, a.refreshGitStatus)
 			}),
 		)
 	}
 	children = append(children,
 		gap(),
 		layout.Rigid(func(gtx C) D {
-			return a.sidebarIconAction(gtx, "sidebar.close", a.drawCloseIcon, func() { a.showSidebar = false })
+			return a.sidebarIconAction(gtx, "sidebar.close", icoX, func() { a.showSidebar = false })
 		}),
+		layout.Rigid(func(gtx C) D { return D{Size: image.Pt(gtx.Dp(unit.Dp(8)), 0)} }),
 	)
 	return layout.Flex{Axis: layout.Horizontal, Alignment: layout.Middle}.Layout(gtx, children...)
 }
 
-func (a *App) sidebarIconAction(gtx C, id string, draw func(C, image.Point, color.NRGBA), fn func()) D {
+func (a *App) sidebarIconAction(gtx C, id string, icon iconID, fn func()) D {
 	clk := a.overlayAction(id)
 	return clickable(gtx, clk, pointer.CursorPointer, func(gtx C) D {
 		if clickedState(clk) && fn != nil {
 			fn()
 		}
-		sz := image.Pt(gtx.Dp(unit.Dp(24)), gtx.Dp(unit.Dp(24)))
+		sz := image.Pt(gtx.Dp(unit.Dp(28)), gtx.Dp(unit.Dp(28)))
 		gtx.Constraints = layout.Exact(sz)
+		bg := color.NRGBA{}
 		if clk.Hovered() {
-			fillRRect(gtx, image.Rect(0, 0, sz.X, sz.Y), a.ui.Surface3, float32(gtx.Dp(unit.Dp(5))))
+			bg = a.ui.Surface2
 		}
+		fillRRect(gtx, image.Rect(0, 0, sz.X, sz.Y), bg, float32(gtx.Dp(unit.Dp(8))))
 		col := a.ui.TextFaint
 		if clk.Hovered() {
 			col = a.ui.Text
 		}
-		d := gtx.Dp(unit.Dp(14))
-		layout.Center.Layout(gtx, func(gtx C) D {
-			gtx.Constraints = layout.Exact(image.Pt(d, d))
-			draw(gtx, image.Pt(d, d), col)
-			return D{Size: image.Pt(d, d)}
-		})
+		d := gtx.Dp(unit.Dp(15))
+		off := op.Offset(image.Pt((sz.X-d)/2, (sz.Y-d)/2)).Push(gtx.Ops)
+		a.drawIcon(gtx, icon, image.Pt(d, d), col)
+		off.Pop()
 		return D{Size: sz}
 	})
-}
-
-func (a *App) drawNewFileIcon(gtx C, sz image.Point, col color.NRGBA) {
-	w, h := float32(sz.X), float32(sz.Y)
-	strokeRRectPx(gtx, image.Rect(int(w*0.22), int(h*0.12), int(w*0.66), int(h*0.88)), 2, col, 1.3)
-	var plus clip.Path
-	plus.Begin(gtx.Ops)
-	plus.MoveTo(f32.Pt(w*0.72, h*0.62))
-	plus.LineTo(f32.Pt(w*0.72, h*0.92))
-	plus.MoveTo(f32.Pt(w*0.57, h*0.77))
-	plus.LineTo(f32.Pt(w*0.87, h*0.77))
-	paint.FillShape(gtx.Ops, col, clip.Stroke{Path: plus.End(), Width: 1.3}.Op())
-}
-
-func (a *App) drawRefreshIcon(gtx C, sz image.Point, col color.NRGBA) {
-	w, h := float32(sz.X), float32(sz.Y)
-	cx, cy := w/2, h/2
-	r := w * 0.30
-	ring := clip.Ellipse{Min: image.Pt(int(cx-r), int(cy-r)), Max: image.Pt(int(cx+r), int(cy+r))}
-	paint.FillShape(gtx.Ops, col, clip.Stroke{Path: ring.Path(gtx.Ops), Width: 1.35}.Op())
-	var arrow clip.Path
-	arrow.Begin(gtx.Ops)
-	arrow.MoveTo(f32.Pt(cx+r*0.15, cy-r))
-	arrow.LineTo(f32.Pt(cx+r*0.85, cy-r*0.35))
-	arrow.LineTo(f32.Pt(cx+r*0.15, cy-r*0.15))
-	paint.FillShape(gtx.Ops, col, clip.Stroke{Path: arrow.End(), Width: 1.3}.Op())
-}
-
-func (a *App) drawCloseIcon(gtx C, sz image.Point, col color.NRGBA) {
-	w, h := float32(sz.X), float32(sz.Y)
-	arm := w * 0.24
-	var p clip.Path
-	p.Begin(gtx.Ops)
-	p.MoveTo(f32.Pt(w/2-arm, h/2-arm))
-	p.LineTo(f32.Pt(w/2+arm, h/2+arm))
-	p.MoveTo(f32.Pt(w/2+arm, h/2-arm))
-	p.LineTo(f32.Pt(w/2-arm, h/2+arm))
-	paint.FillShape(gtx.Ops, col, clip.Stroke{Path: p.End(), Width: 1.3}.Op())
 }
 
 func (a *App) sidebarEmpty(gtx C, title, subtitle, actionLabel string, action func()) D {
@@ -762,16 +1044,25 @@ func (a *App) sidebarExplorer(gtx C) D {
 	return layout.Stack{Alignment: layout.NW}.Layout(gtx,
 		layout.Stacked(func(gtx C) D {
 			return layout.Flex{Axis: layout.Vertical}.Layout(gtx,
+				layout.Rigid(func(gtx C) D { return a.explorerFilter(gtx) }),
 				layout.Flexed(1, func(gtx C) D {
 					if len(a.treeRows) == 0 {
 						if a.root == "" {
 							return a.sidebarEmpty(gtx,
 								"未打开工作区", "从本地文件夹打开一个项目", "打开文件夹", a.pickFolderAsync)
 						}
+						if strings.TrimSpace(a.treeQuery) != "" {
+							return a.sidebarEmpty(gtx,
+								"没有匹配的文件", "换个关键词，或清空筛选条件", "清空筛选", func() {
+									a.treeInput.SetText("")
+									a.treeQuery = ""
+									a.rebuildTreeRows()
+								})
+						}
 						return a.sidebarEmpty(gtx,
 							"工作区是空的", "没有可显示的文件或文件夹", "重新扫描", a.rebuildTreeRows)
 					}
-					return layout.Inset{Top: unit.Dp(4), Bottom: unit.Dp(4)}.Layout(gtx, func(gtx C) D {
+					return layout.Inset{Top: unit.Dp(2), Bottom: unit.Dp(4)}.Layout(gtx, func(gtx C) D {
 						return layout.Stack{Alignment: layout.NW}.Layout(gtx,
 							layout.Stacked(func(gtx C) D {
 								d := a.treeList.Layout(gtx, len(a.treeRows), func(gtx C, i int) D {
@@ -786,7 +1077,7 @@ func (a *App) sidebarExplorer(gtx C) D {
 								return d
 							}),
 							layout.Stacked(func(gtx C) D {
-								return a.listScrollbar(gtx, &a.treeList, len(a.treeRows), gtx.Dp(unit.Dp(26)))
+								return a.listScrollbar(gtx, &a.treeList, len(a.treeRows), gtx.Dp(treeRowHeight))
 							}),
 						)
 					})
@@ -795,11 +1086,17 @@ func (a *App) sidebarExplorer(gtx C) D {
 					if a.root == "" {
 						return D{}
 					}
-					return layout.Inset{Left: unit.Dp(12), Right: unit.Dp(10), Top: unit.Dp(2), Bottom: unit.Dp(5)}.Layout(gtx, func(gtx C) D {
+					showHint := gtx.Constraints.Max.X >= gtx.Dp(unit.Dp(300))
+					return layout.Inset{Left: unit.Dp(14), Right: unit.Dp(12), Top: unit.Dp(4), Bottom: unit.Dp(8)}.Layout(gtx, func(gtx C) D {
 						return layout.Flex{Axis: layout.Horizontal, Alignment: layout.Middle}.Layout(gtx,
-							layout.Rigid(a.txt(fmt.Sprintf("%d 个文件", a.workspaceFileCount), 9.5, a.ui.TextFaint, 400).Layout),
+							layout.Rigid(a.txt(fmt.Sprintf("%d 个文件", a.workspaceFileCount), textMicro, a.ui.TextFaint, 400).Layout),
 							layout.Flexed(1, flexFill),
-							layout.Rigid(a.txt("右键：新建 / 重命名 / 删除", 9, a.ui.TextFaint, 400).Layout),
+							layout.Rigid(func(gtx C) D {
+								if !showHint {
+									return D{}
+								}
+								return a.txt("右键：新建 / 重命名 / 删除", unit.Sp(10), a.ui.TextFaint, 400).Layout(gtx)
+							}),
 						)
 					})
 				}),
@@ -807,6 +1104,76 @@ func (a *App) sidebarExplorer(gtx C) D {
 		}),
 		layout.Stacked(func(gtx C) D { return a.treeMenuView(gtx) }),
 	)
+}
+
+// explorerFilter is the filename filter above the workspace tree. It reuses
+// the flat workspace file list built by the background scan, so typing never
+// touches the disk.
+// explorerFilter is the filename filter above the workspace tree. It reuses
+// the flat workspace file list built by the background scan, so typing never
+// touches the disk.
+func (a *App) explorerFilter(gtx C) D {
+	if a.root == "" {
+		return D{}
+	}
+	if got := strings.TrimSpace(a.treeInput.Text()); got != a.treeQuery {
+		a.treeQuery = got
+		a.treeList.Position = layout.Position{}
+		a.rebuildTreeRows()
+	}
+	return layout.Inset{Left: unit.Dp(10), Right: unit.Dp(10), Top: unit.Dp(8), Bottom: unit.Dp(4)}.Layout(gtx, func(gtx C) D {
+		hh := gtx.Dp(unit.Dp(32))
+		gtx.Constraints = layout.Exact(image.Pt(gtx.Constraints.Max.X, hh))
+		fillRRect(gtx, image.Rect(0, 0, gtx.Constraints.Max.X, hh), a.ui.Surface2, float32(gtx.Dp(unit.Dp(10))))
+		if gtx.Focused(&a.treeInput) {
+			strokeRRect(gtx, image.Rect(0, 0, gtx.Constraints.Max.X, hh), a.ui.FocusRing, float32(gtx.Dp(unit.Dp(10))))
+		} else {
+			strokeRRect(gtx, image.Rect(0, 0, gtx.Constraints.Max.X, hh), a.ui.LineSoft, float32(gtx.Dp(unit.Dp(10))))
+		}
+		return layout.Inset{Left: unit.Dp(9), Right: unit.Dp(6)}.Layout(gtx, func(gtx C) D {
+			gtx.Constraints.Min.Y = hh
+			return layout.Flex{Axis: layout.Horizontal, Alignment: layout.Middle}.Layout(gtx,
+				layout.Rigid(func(gtx C) D {
+					d := gtx.Dp(unit.Dp(13))
+					gtx.Constraints = layout.Exact(image.Pt(d, d))
+					a.drawIcon(gtx, icoSearch, image.Pt(d, d), a.ui.TextFaint)
+					return D{Size: image.Pt(d, d)}
+				}),
+				layout.Rigid(func(gtx C) D { return D{Size: image.Pt(gtx.Dp(7), 0)} }),
+				layout.Flexed(1, func(gtx C) D {
+					style := material.Editor(a.th, &a.treeInput, trText("按文件名筛选…"))
+					style.TextSize = textSmall
+					style.Color = a.ui.Text
+					style.HintColor = a.ui.TextFaint
+					style.SelectionColor = a.ui.SelectionBg
+					return style.Layout(gtx)
+				}),
+				layout.Rigid(func(gtx C) D {
+					if a.treeInput.Text() == "" {
+						return D{}
+					}
+					clk := a.overlayAction("explorer.filter.clear")
+					return clickable(gtx, clk, pointer.CursorPointer, func(gtx C) D {
+						if clickedState(clk) {
+							a.treeInput.SetText("")
+							a.treeQuery = ""
+							a.rebuildTreeRows()
+						}
+						sz := image.Pt(gtx.Dp(unit.Dp(20)), gtx.Dp(unit.Dp(20)))
+						gtx.Constraints = layout.Exact(sz)
+						if clk.Hovered() {
+							fillRRect(gtx, image.Rect(0, 0, sz.X, sz.Y), a.ui.Surface3, float32(sz.Y)/2)
+						}
+						d := gtx.Dp(unit.Dp(10))
+						off := op.Offset(image.Pt((sz.X-d)/2, (sz.Y-d)/2)).Push(gtx.Ops)
+						a.drawIcon(gtx, icoX, image.Pt(d, d), a.ui.TextFaint)
+						off.Pop()
+						return D{Size: sz}
+					})
+				}),
+			)
+		})
+	})
 }
 
 func (a *App) sidebarSearch(gtx C) D {
@@ -937,19 +1304,27 @@ func (a *App) searchFilterChip(gtx C, id, label, hint string, on bool, fn func()
 		if clickedState(clk) {
 			fn()
 		}
-		h := gtx.Dp(unit.Dp(22))
-		w := max(gtx.Dp(unit.Dp(24)), gtx.Dp(unit.Dp(float32(12+len([]rune(label))*6))))
+		h := gtx.Dp(unit.Dp(24))
+		runeCount := len([]rune(label))
+		w := max(gtx.Dp(unit.Dp(28)), gtx.Dp(unit.Dp(float32(14+runeCount*7))))
 		gtx.Constraints = layout.Exact(image.Pt(w, h))
-		bg := a.ui.Surface3
+		radius := float32(gtx.Dp(unit.Dp(7)))
+		bg := a.ui.Surface2
+		border := color.NRGBA{}
 		col := a.ui.TextDim
 		if on {
 			bg = a.ui.AccentSoft
+			border = a.ui.AccentLine
 			col = a.ui.Accent
 		} else if clk.Hovered() {
-			bg = a.ui.Surface
+			bg = a.ui.Surface3
+			col = a.ui.Text
 		}
-		fillRRect(gtx, image.Rect(0, 0, w, h), bg, float32(gtx.Dp(unit.Dp(5))))
-		l := a.txt(label, 10, col, 600)
+		fillRRect(gtx, image.Rect(0, 0, w, h), bg, radius)
+		if border.A != 0 {
+			strokeRRect(gtx, image.Rect(0, 0, w, h), border, radius)
+		}
+		l := a.txt(label, textTiny, col, 600)
 		l.MaxLines = 1
 		return layout.Center.Layout(gtx, l.Layout)
 	})
@@ -1011,6 +1386,13 @@ func (a *App) searchGroupRow(gtx C, row searchRow) D {
 					return D{Size: image.Pt(d, d)}
 				}),
 				layout.Rigid(func(gtx C) D { return D{Size: image.Pt(gtx.Dp(4), 0)} }),
+				layout.Rigid(func(gtx C) D {
+					d := gtx.Dp(unit.Dp(13))
+					gtx.Constraints = layout.Exact(image.Pt(d, d))
+					a.drawTreeFileIcon(gtx, row.Path, image.Pt(d, d), a.ui.TextFaint)
+					return D{Size: image.Pt(d, d)}
+				}),
+				layout.Rigid(func(gtx C) D { return D{Size: image.Pt(gtx.Dp(6), 0)} }),
 
 				layout.Rigid(func(gtx C) D {
 					l := a.txt(filepathBase(row.Path), 11, a.ui.Text, 500)
@@ -1100,6 +1482,16 @@ func (a *App) sidebarSourceControl(gtx C) D {
 		return a.emptyState(gtx, "git", msg, "", "重新检测", a.refreshGitStatus)
 	}
 	return layout.Flex{Axis: layout.Vertical}.Layout(gtx,
+		layout.Rigid(func(gtx C) D {
+			// A pending cherry-pick, revert or merge blocks every other git
+			// operation. Without a banner the user has no way out of it.
+			state := a.gitSequencerPending()
+			if state == "" {
+				return D{}
+			}
+			return layout.Inset{Left: unit.Dp(10), Right: unit.Dp(10), Top: unit.Dp(6), Bottom: unit.Dp(4)}.Layout(gtx,
+				a.txt("有未完成的"+gitSequencerLabel(state)+"，请先继续或中止", 10.5, a.ui.Warn, 500).Layout)
+		}),
 		layout.Rigid(func(gtx C) D {
 			return layout.Inset{Left: unit.Dp(12), Right: unit.Dp(10), Top: unit.Dp(8), Bottom: unit.Dp(6)}.Layout(gtx, func(gtx C) D {
 				return layout.Flex{Axis: layout.Horizontal, Alignment: layout.Middle}.Layout(gtx,
@@ -1224,20 +1616,32 @@ func (a *App) sidebarButton(gtx C, id, label string, primary bool, fn func()) D 
 		if clickedState(clk) && fn != nil {
 			fn()
 		}
-		sz := image.Pt(gtx.Constraints.Max.X, gtx.Dp(unit.Dp(30)))
+		sz := image.Pt(gtx.Constraints.Max.X, gtx.Dp(unit.Dp(32)))
 		gtx.Constraints = layout.Exact(sz)
-		bg := a.ui.Surface3
-		col := a.ui.Text
+		radius := float32(gtx.Dp(unit.Dp(10)))
+		fg := a.ui.TextDim
 		if primary {
-			bg = a.ui.AccentSoft
-			col = a.ui.Accent
+			from, to := a.ui.GradFrom, a.ui.GradTo
+			if clk.Hovered() {
+				from, to = a.ui.GradHoverFrom, a.ui.GradHoverTo
+			}
+			fillGradientRRect(gtx, image.Rect(0, 0, sz.X, sz.Y), radius, from, to, true)
+			fg = a.ui.OnAccent
+		} else {
+			bg, border := a.ui.Surface2, a.ui.LineSoft
+			if clk.Hovered() {
+				bg, border, fg = a.ui.Surface3, a.ui.Line, a.ui.Text
+			}
+			fillRRect(gtx, image.Rect(0, 0, sz.X, sz.Y), bg, radius)
+			strokeRRect(gtx, image.Rect(0, 0, sz.X, sz.Y), border, radius)
 		}
-		if clk.Hovered() {
-			bg = withAlpha(a.ui.Accent, 32)
+		weight := font.Weight(500)
+		if primary {
+			weight = 600
 		}
-		fillRRect(gtx, image.Rect(0, 0, sz.X, sz.Y), bg, float32(gtx.Dp(unit.Dp(6))))
-		layout.Center.Layout(gtx, a.txtRaw(label, 11, col, 500).Layout)
-		return D{Size: sz}
+		return layout.Center.Layout(gtx, func(gtx C) D {
+			return a.txt(label, textSmall, fg, weight).Layout(gtx)
+		})
 	})
 }
 
@@ -1246,10 +1650,17 @@ func (a *App) sidebarButton(gtx C, id, label string, primary bool, fn func()) D 
 func (a *App) vscodePanel(gtx C) D {
 	width := gtx.Constraints.Max.X
 	minH := gtx.Dp(unit.Dp(140))
-	maxH := gtx.Constraints.Max.Y - gtx.Dp(unit.Dp(160))
-	if maxH < minH {
-		maxH = minH
+	if a.mode(gtx).Short {
+		// Short windows give the editor more vertical room.
+		minH = gtx.Dp(unit.Dp(104))
 	}
+	pxPerDp := gtx.Metric.PxPerDp
+	if pxPerDp <= 0 {
+		pxPerDp = 1
+	}
+	// maxPanelHeight works in device pixels; gtx.Dp(1) was only a coarse
+	// approximation at fractional DPI scaling.
+	maxH := maxPanelHeight(gtx.Constraints.Max.Y, minH, int(pxPerDp+0.5))
 	h := gtx.Dp(unit.Dp(a.panelHeightDp))
 	if h < minH {
 		h = minH
@@ -1257,17 +1668,13 @@ func (a *App) vscodePanel(gtx C) D {
 	if h > maxH {
 		h = maxH
 	}
-	handleH := max(5, gtx.Dp(unit.Dp(5)))
+	handleH := max(6, gtx.Dp(unit.Dp(6)))
 	handle := image.Rect(0, 0, width, handleH)
 	func() {
 		defer clip.Rect(handle).Push(gtx.Ops).Pop()
 		event.Op(gtx.Ops, &a.panelResizeTag)
 		pointer.CursorNorthSouthResize.Add(gtx.Ops)
 	}()
-	pxPerDp := gtx.Metric.PxPerDp
-	if pxPerDp <= 0 {
-		pxPerDp = 1
-	}
 	for {
 		ev, ok := gtx.Event(pointer.Filter{Target: &a.panelResizeTag, Kinds: pointer.Press | pointer.Drag | pointer.Release})
 		if !ok {
@@ -1311,16 +1718,13 @@ func (a *App) vscodePanel(gtx C) D {
 	}
 	gtx.Constraints = layout.Exact(image.Pt(width, h))
 	fillMax(gtx, a.ui.Surface)
-	paint.FillShape(gtx.Ops, a.ui.Line, clip.Rect{Min: image.Pt(0, 0), Max: image.Pt(width, 1)}.Op())
+	paint.FillShape(gtx.Ops, a.ui.LineSoft, clip.Rect{Min: image.Pt(0, 0), Max: image.Pt(width, 1)}.Op())
 	if a.panelResizing {
-		paint.FillShape(gtx.Ops, a.ui.Accent, clip.Rect{Min: image.Pt(0, 0), Max: image.Pt(width, 1)}.Op())
+		fillGradient(gtx, image.Rect(0, 0, width, 2), a.ui.GradFrom, a.ui.GradTo, true)
 	}
 	return layout.Flex{Axis: layout.Vertical}.Layout(gtx,
 		layout.Rigid(func(gtx C) D {
 			gtx.Constraints = layout.Exact(image.Pt(width, handleH))
-			if a.panelResizing {
-				fillMax(gtx, withAlpha(a.ui.Accent, 24))
-			}
 			return D{Size: image.Pt(width, handleH)}
 		}),
 		layout.Flexed(1, func(gtx C) D { return a.drawerContent(gtx) }),
@@ -1329,55 +1733,36 @@ func (a *App) vscodePanel(gtx C) D {
 
 // --- icons ----------------------------------------------------------------
 
-func (a *App) drawRunIcon(gtx C, sz image.Point, col color.NRGBA) {
-	w, h := float32(sz.X), float32(sz.Y)
-	var p clip.Path
-	p.Begin(gtx.Ops)
-	p.MoveTo(f32.Pt(w*0.32, h*0.22))
-	p.LineTo(f32.Pt(w*0.78, h*0.50))
-	p.LineTo(f32.Pt(w*0.32, h*0.78))
-	p.Close()
-	paint.FillShape(gtx.Ops, col, clip.Stroke{Path: p.End(), Width: 1.4}.Op())
-}
-
-func (a *App) drawPanelIcon(gtx C, sz image.Point, col color.NRGBA) {
-	w, h := float32(sz.X), float32(sz.Y)
-	strokeRRectPx(gtx, image.Rect(int(w*0.16), int(h*0.20), int(w*0.84), int(h*0.80)), 2, col, 1.3)
-	var p clip.Path
-	p.Begin(gtx.Ops)
-	p.MoveTo(f32.Pt(w*0.16, h*0.60))
-	p.LineTo(f32.Pt(w*0.84, h*0.60))
-	paint.FillShape(gtx.Ops, col, clip.Stroke{Path: p.End(), Width: 1.3}.Op())
-}
-
 // activityTipLayer draws a small label next to the hovered activity-bar icon.
 // It is not a modal overlay; the card takes no pointer input so clicking still
 // reaches the activity button underneath.
+// activityTipLayer draws a floating label next to the hovered activity-rail
+// icon. It takes no pointer input, so clicks still reach the button beneath.
 func (a *App) activityTipLayer(gtx C) D {
 	if a.tipText == "" || a.showLogoMenu || a.hasModalOverlay() {
 		return D{}
 	}
-	label := a.tipText
-	paddingX := gtx.Dp(unit.Dp(9))
-	height := gtx.Dp(unit.Dp(24))
+	label := trText(a.tipText)
+	paddingX := gtx.Dp(unit.Dp(10))
+	height := gtx.Dp(unit.Dp(26))
 	measure := gtx
 	measure.Constraints.Min.X = 0
+	measure.Constraints.Min.Y = 0
 	macro := op.Record(gtx.Ops)
-	dims := a.txt(label, 10.5, a.ui.Text, 500).Layout(measure)
-	macro.Stop()
-	textW := dims.Size.X
-	width := textW + paddingX*2
-	x := gtx.Dp(unit.Dp(52))
-	y := gtx.Dp(unit.Dp(44+8)) + gtx.Dp(unit.Dp(float32(a.tipTab*48)))
-	// Keep the tip inside the window on small screens.
+	dims := a.txt(label, textTiny, a.ui.Text, 500).Layout(measure)
+	call := macro.Stop()
+	width := dims.Size.X + paddingX*2
+	x := gtx.Dp(unit.Dp(58))
+	y := gtx.Dp(headerHeight) + gtx.Dp(unit.Dp(6)) + gtx.Dp(activityRowH)*a.tipTab + (gtx.Dp(activityRowH)-height)/2
 	if x+width > gtx.Constraints.Max.X-gtx.Dp(unit.Dp(8)) {
 		return D{}
 	}
-	fillRRect(gtx, image.Rect(x, y, x+width, y+height), a.ui.Surface3, float32(gtx.Dp(unit.Dp(5))))
-	strokeRRect(gtx, image.Rect(x, y, x+width, y+height), a.ui.LineSoft, float32(gtx.Dp(unit.Dp(5))))
-	return layout.Inset{Left: unit.Dp(0), Right: unit.Dp(0)}.Layout(gtx, func(gtx C) D {
-		off := op.Offset(image.Pt(x+paddingX, y+(height-gtx.Dp(unit.Dp(15)))/2)).Push(gtx.Ops)
-		defer off.Pop()
-		return a.txt(label, 10.5, a.ui.Text, 500).Layout(gtx)
-	})
+	rect := image.Rect(x, y, x+width, y+height)
+	fillRRect(gtx, image.Rect(x-1, y, x+width+1, y+height+2), withAlpha(a.ui.Shadow, 40), float32(height+2)/2)
+	fillRRect(gtx, rect, a.ui.SurfaceHi, float32(height)/2)
+	strokeRRect(gtx, rect, a.ui.Line, float32(height)/2)
+	off := op.Offset(image.Pt(x+paddingX, y+(height-dims.Size.Y)/2)).Push(gtx.Ops)
+	call.Add(gtx.Ops)
+	off.Pop()
+	return D{Size: image.Pt(width, height)}
 }

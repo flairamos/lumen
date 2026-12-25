@@ -58,6 +58,61 @@ type rgSubmatch struct {
 // be started at all; when it is false the caller falls back to the next
 // engine.
 func searchRipgrep(ctx context.Context, absRoot, rgPath, query string, opts Options) (Result, bool, error) {
+	ctx, cancel := context.WithCancel(ctx)
+	defer cancel()
+	cmd := ripgrepCommand(ctx, rgPath, absRoot, query, opts)
+	var stderr bytes.Buffer
+	cmd.Stderr = &stderr
+	stdout, err := cmd.StdoutPipe()
+	if err != nil {
+		return Result{}, false, nil
+	}
+	wait, err := startProcess(ctx, cmd)
+	if err != nil {
+		return Result{}, false, nil
+	}
+
+	c := newCollector(opts)
+	parseErr := parseRipgrepOutput(stdout, absRoot, c)
+	limitStop := false
+	if parseErr != nil && !errors.Is(parseErr, errStop) {
+		// Stop a child that is still producing output after a protocol error.
+		cancel()
+		_ = wait()
+		return Result{}, true, fmt.Errorf("ripgrep: %w", parseErr)
+	}
+	if parseErr != nil {
+		// Stop a child that is still producing output after we hit a limit.
+		// Its expected non-zero exit must not turn a successful truncated
+		// result into an error.
+		limitStop = true
+		cancel()
+	}
+	waitErr := wait()
+	if waitErr != nil && !limitStop {
+		if ctx.Err() != nil {
+			return Result{}, true, ctx.Err()
+		}
+		// ripgrep exits with 1 when it found nothing. That is a successful
+		// search with an empty result, not a failure: reporting it as an error
+		// turned "search for a word that does not exist" into "search failed".
+		if exit, ok := waitErr.(*exec.ExitError); ok && exit.ExitCode() == 1 {
+			return c.result(engineRipgrep), true, nil
+		}
+		msg := strings.TrimSpace(stderr.String())
+		if msg != "" {
+			return Result{}, true, fmt.Errorf("ripgrep: %s", msg)
+		}
+		return Result{}, true, fmt.Errorf("ripgrep: %w", waitErr)
+	}
+	return c.result(engineRipgrep), true, nil
+}
+
+// ripgrepCommand builds the ripgrep child for one search. It is a separate
+// builder, rather than an inline exec, so a test can pin it to the hidden
+// launch: Lumen is a windowsgui process, and a plain exec made Windows flash a
+// command window for every debounced keystroke in the search sidebar.
+func ripgrepCommand(ctx context.Context, rgPath, absRoot, query string, opts Options) *exec.Cmd {
 	args := []string{
 		"--json", "--no-messages", "--no-require-git",
 		"-n", "--column", "--color", "never",
@@ -69,48 +124,7 @@ func searchRipgrep(ctx context.Context, absRoot, rgPath, query string, opts Opti
 		args = append(args, "-F")
 	}
 	args = append(args, "--", query, absRoot)
-
-	ctx, cancel := context.WithCancel(ctx)
-	defer cancel()
-	cmd := exec.CommandContext(ctx, rgPath, args...)
-	var stderr bytes.Buffer
-	cmd.Stderr = &stderr
-	stdout, err := cmd.StdoutPipe()
-	if err != nil {
-		return Result{}, false, nil
-	}
-	if err := cmd.Start(); err != nil {
-		return Result{}, false, nil
-	}
-
-	c := newCollector(opts)
-	parseErr := parseRipgrepOutput(stdout, absRoot, c)
-	limitStop := false
-	if parseErr != nil && !errors.Is(parseErr, errStop) {
-		// Stop a child that is still producing output after a protocol error.
-		cancel()
-		_ = cmd.Wait()
-		return Result{}, true, fmt.Errorf("ripgrep: %w", parseErr)
-	}
-	if parseErr != nil {
-		// Stop a child that is still producing output after we hit a limit.
-		// Its expected non-zero exit must not turn a successful truncated
-		// result into an error.
-		limitStop = true
-		cancel()
-	}
-	waitErr := cmd.Wait()
-	if waitErr != nil && !limitStop {
-		if ctx.Err() != nil {
-			return Result{}, true, ctx.Err()
-		}
-		msg := strings.TrimSpace(stderr.String())
-		if msg != "" {
-			return Result{}, true, fmt.Errorf("ripgrep: %s", msg)
-		}
-		return Result{}, true, fmt.Errorf("ripgrep: %w", waitErr)
-	}
-	return c.result(engineRipgrep), true, nil
+	return hiddenCommandContext(ctx, rgPath, args...)
 }
 
 // parseRipgrepOutput consumes ripgrep's JSON-lines stream and records matches.

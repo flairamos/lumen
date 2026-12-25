@@ -110,15 +110,16 @@ func (c gitChange) DisplayPath() string {
 // one closure on the UI thread so a repaint never observes a half-updated
 // repository.
 type gitStatusResult struct {
-	repo    bool
-	root    string
-	branch  string
-	ahead   int
-	behind  int
-	changes []gitChange
-	local   []gitBranch
-	remote  []gitBranch
-	errText string
+	repo     bool
+	root     string
+	repoRoot string
+	branch   string
+	ahead    int
+	behind   int
+	changes  []gitChange
+	local    []gitBranch
+	remote   []gitBranch
+	errText  string
 }
 
 // gitSnapshot returns a consistent copy for the UI thread.
@@ -148,6 +149,7 @@ func (a *App) gitMeta() (ahead, behind int, busy bool, feedback string) {
 
 func (a *App) clearGitStatus() {
 	a.gitMu.Lock()
+	a.gitGen++
 	a.gitRepo = false
 	a.gitRoot = ""
 	a.gitBranch = ""
@@ -168,14 +170,48 @@ func (a *App) clearGitStatus() {
 	a.gitHistoryPath = ""
 	a.gitHistoryAt = time.Time{}
 	a.gitHistorySeq++
+	a.gitHistoryRef = ""
+	a.gitHistoryAuthor = ""
+	a.gitHistoryGrep = ""
+	a.gitHistoryRefIn.SetText("")
+	a.gitHistoryAuthorIn.SetText("")
+	a.gitHistoryGrepIn.SetText("")
+	a.gitHistoryDraft = gitHistoryFilter{}
+	a.gitHistoryDirty = false
+	a.gitHistoryMore = false
+	a.gitHistoryPending = false
+	a.gitHistoryLoading = false
+	a.gitHistoryGraph = gitGraph{}
+	a.resetGitHistorySelection()
+	a.gitHistoryMenu = false
+	a.showBlame = false
+	a.blameTitle = ""
+	a.blameRows = nil
+	a.blameErr = ""
+	a.blameLoading = false
+	a.blameTruncated = false
+	a.blameSeq++
 	a.gitBlame = gitBlameInfo{}
 	a.gitBlamePath = ""
 	a.gitBlameLine = 0
 	a.gitBlameSeq++
 	a.gitMenu = false
 	a.gitBranchMenu = false
+	a.gitHeaderMenu = false
+	a.gitHunkMenu = false
+	a.gitStashMenu = false
 	a.gitSelectedPath = ""
 	a.gitBranchSelected = ""
+	a.gitSelRows = nil
+	a.gitSelAnchor, a.gitSelAnchorKey = 0, ""
+	a.gitListRows = nil
+	a.clearGitInline()
+	a.gitStash = nil
+	a.gitStashErr = ""
+	a.gitStashAt = time.Time{}
+	a.gitStashSeq++
+	a.gitAmend = false
+	a.gitAmendSeq++
 	a.gitMu.Unlock()
 }
 
@@ -229,6 +265,7 @@ func (a *App) startGitRefresh(clearFeedback bool) {
 	}
 	a.gitLoading = true
 	a.gitRefreshPending = false
+	gen := a.gitGen
 	if clearFeedback {
 		// A stale "已暂存/已提交" line next to freshly loaded data is misleading.
 		a.gitFeedback = ""
@@ -238,35 +275,37 @@ func (a *App) startGitRefresh(clearFeedback bool) {
 		repo, repoRoot, branch, ahead, behind, changes, errText := loadGitStatus(root)
 		local, remote := loadGitBranches(root)
 		a.post(func() {
-			a.applyGitStatus(root, gitStatusResult{
-				repo:    repo,
-				root:    repoRoot,
-				branch:  branch,
-				ahead:   ahead,
-				behind:  behind,
-				changes: changes,
-				local:   local,
-				remote:  remote,
-				errText: errText,
+			a.applyGitStatusGen(root, gen, gitStatusResult{
+				repo:     repo,
+				root:     repoRoot,
+				repoRoot: repoRoot,
+				branch:   branch,
+				ahead:    ahead,
+				behind:   behind,
+				changes:  changes,
+				local:    local,
+				remote:   remote,
+				errText:  errText,
 			})
 		})
 	}()
 }
 
-// applyGitStatus installs a finished load. It runs on the UI thread, so it may
-// read a.root without racing the workspace switcher.
+// applyGitStatus installs a finished load for the current generation.
 func (a *App) applyGitStatus(root string, res gitStatusResult) {
 	a.gitMu.Lock()
-	if a.root != root {
+	gen := a.gitGen
+	a.gitMu.Unlock()
+	a.applyGitStatusGen(root, gen, res)
+}
+
+func (a *App) applyGitStatusGen(root string, gen uint64, res gitStatusResult) {
+	a.gitMu.Lock()
+	if gen != a.gitGen || a.root != root {
 		// The workspace changed while git was running. Drop the stale snapshot
-		// but honour a refresh that was queued for the new workspace meanwhile.
-		pending := a.gitRefreshPending
-		a.gitLoading = false
-		a.gitRefreshPending = false
+		// without touching the new workspace's loading/refresh flags: those
+		// belong to its own generation and its own in-flight load.
 		a.gitMu.Unlock()
-		if pending {
-			a.gitRequestRefresh()
-		}
 		return
 	}
 	a.gitLoading = false
@@ -280,12 +319,20 @@ func (a *App) applyGitStatus(root string, res gitStatusResult) {
 	a.gitLocal = res.local
 	a.gitRemote = res.remote
 	a.gitErr = res.errText
+	a.gitSequencer = gitSequencerState(res.repoRoot)
 	a.gitLoaded = true
 	pending := a.gitRefreshPending
 	a.gitRefreshPending = false
 	a.gitMenu = false
 	a.gitBranchMenu = false
+	a.gitHeaderMenu = false
+	a.gitHunkMenu = false
+	a.gitStashMenu = false
+	a.gitHistoryMenu = false
 	a.gitMu.Unlock()
+	a.dropGitInlineIfGone(res.changes)
+	// A row the new status no longer lists cannot stay selected.
+	a.pruneGitSel(res.changes)
 	if pending {
 		a.gitRequestRefresh()
 	}

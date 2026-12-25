@@ -24,8 +24,8 @@ type largeFileView struct {
 	file *largeFile
 	list layout.List
 
-	tag    struct{}
-	keyTag struct{}
+	tag    eventTag
+	keyTag eventTag
 
 	anchor, cursor int
 	dragging       bool

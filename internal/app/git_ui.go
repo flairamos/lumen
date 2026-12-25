@@ -4,8 +4,8 @@ import (
 	"fmt"
 	"image"
 	"image/color"
-	"path/filepath"
 	"strings"
+	"time"
 
 	"gioui.org/layout"
 	"gioui.org/op"
@@ -68,8 +68,100 @@ type gitBranchRow struct {
 	index  int
 }
 
+// Source-control sub-pages. The drawer keeps its single "源代码管理" tab; the
+// page itself switches between the change list, the commit history and the
+// stash list (S0).
+const (
+	gitViewChanges = iota
+	gitViewHistory
+	gitViewStash
+)
+
+// gitOverlayView is the whole source-control page: the view switch on top and
+// the selected page below it.
 func (a *App) gitOverlayView(gtx C) D {
 	a.ensureGitLoaded()
+	return layout.Flex{Axis: layout.Vertical}.Layout(gtx,
+		layout.Rigid(func(gtx C) D { return a.gitViewSwitch(gtx) }),
+		layout.Rigid(func(gtx C) D { return a.hline(gtx, a.ui.LineSoft) }),
+		layout.Flexed(1, func(gtx C) D {
+			switch a.gitView {
+			case gitViewHistory:
+				return a.gitHistoryPanel(gtx)
+			case gitViewStash:
+				return a.gitStashPanel(gtx)
+			default:
+				return a.gitChangesView(gtx)
+			}
+		}),
+	)
+}
+
+// gitViewSwitch is the 变更 | 历史 | 贮藏 segmented control. It reuses the
+// shared segment widget so it looks like the rest of the settings UI.
+func (a *App) gitViewSwitch(gtx C) D {
+	labels := []string{"变更", "历史", "贮藏"}
+	views := []int{gitViewChanges, gitViewHistory, gitViewStash}
+	return layout.Inset{Left: unit.Dp(12), Right: unit.Dp(8), Top: unit.Dp(6), Bottom: unit.Dp(6)}.Layout(gtx, func(gtx C) D {
+		children := make([]layout.FlexChild, 0, len(labels)*2+2)
+		for i, label := range labels {
+			i, label := i, label
+			if i > 0 {
+				children = append(children, layout.Rigid(func(gtx C) D { return D{Size: image.Pt(gtx.Dp(6), 0)} }))
+			}
+			children = append(children, layout.Rigid(func(gtx C) D {
+				return a.segment(gtx, a.overlayAction(fmt.Sprintf("git.view.%d", views[i])), label,
+					a.gitView == views[i], func() { a.switchGitView(views[i]) })
+			}))
+		}
+		children = append(children, layout.Flexed(1, flexFill))
+		children = append(children, layout.Rigid(func(gtx C) D {
+			return a.gitSmallButton(gtx, "git.view.refresh", "刷新", !a.gitIsBusy(), func() {
+				switch a.gitView {
+				case gitViewHistory:
+					a.gitHistoryAt = time.Time{}
+					a.refreshGitHistory(true)
+				case gitViewStash:
+					a.refreshGitStash(true)
+				default:
+					a.gitRequestRefresh()
+				}
+			})
+		}))
+		return layout.Flex{Axis: layout.Horizontal, Alignment: layout.Middle}.Layout(gtx, children...)
+	})
+}
+
+// switchGitView changes the source-control page and starts its first load.
+func (a *App) switchGitView(view int) {
+	if a.gitView == view {
+		return
+	}
+	a.gitView = view
+	a.gitMenu = false
+	a.gitBranchMenu = false
+	a.gitHunkMenu = false
+	a.gitHeaderMenu = false
+	a.gitStashMenu = false
+	a.gitHistoryMenu = false
+	if a.gitInlinePath != "" && view != gitViewChanges {
+		// Keep the 4 MB patch buffer only while the change list is visible.
+		a.clearGitInline()
+	}
+	a.clearGitSel()
+	switch view {
+	case gitViewHistory:
+		a.gitHistoryAt = time.Time{}
+		a.refreshGitHistory(true)
+	case gitViewStash:
+		a.refreshGitStash(true)
+	default:
+		a.gitRequestRefresh()
+	}
+}
+
+// gitChangesView is the working-tree page: branch sidebar + change list.
+func (a *App) gitChangesView(gtx C) D {
 	repo, root, branch, changes, errText := a.gitSnapshot()
 	loading := a.gitIsLoading()
 	ahead, behind, busy, feedback := a.gitMeta()
@@ -77,6 +169,8 @@ func (a *App) gitOverlayView(gtx C) D {
 	if a.gitTakeClearPending() {
 		a.gitSubject.SetText("")
 		a.gitBody.SetText("")
+		a.gitAmend = false
+		a.gitAmendSeq++
 	}
 	if !repo {
 		if loading {
@@ -126,7 +220,7 @@ func (a *App) gitSidebar(gtx C, local, remote []gitBranch, busy bool) D {
 	content := func(gtx C) D {
 		return layout.Flex{Axis: layout.Vertical}.Layout(gtx,
 			layout.Rigid(func(gtx C) D {
-				return layout.Inset{Left: unit.Dp(14), Right: unit.Dp(8), Top: unit.Dp(6), Bottom: unit.Dp(4)}.Layout(gtx, func(gtx C) D {
+				d := layout.Inset{Left: unit.Dp(14), Right: unit.Dp(8), Top: unit.Dp(6), Bottom: unit.Dp(4)}.Layout(gtx, func(gtx C) D {
 					return layout.Flex{Axis: layout.Horizontal, Alignment: layout.Middle}.Layout(gtx,
 						layout.Rigid(a.txt("分支", 11.5, a.ui.TextDim, 600).Layout),
 						layout.Flexed(1, flexFill),
@@ -139,6 +233,8 @@ func (a *App) gitSidebar(gtx C, local, remote []gitBranch, busy bool) D {
 						}),
 					)
 				})
+				a.gitBranchHeaderPx = d.Size.Y
+				return d
 			}),
 			layout.Rigid(func(gtx C) D { return a.hline(gtx, a.ui.LineSoft) }),
 			layout.Flexed(1, func(gtx C) D {
@@ -150,7 +246,25 @@ func (a *App) gitSidebar(gtx C, local, remote []gitBranch, busy bool) D {
 			}),
 		)
 	}
-	return a.withGitBranchMenu(gtx, gtx.Dp(unit.Dp(24)), content)
+	// The context menu is drawn at panel level, so this offset converts a
+	// list-local click Y into a panel-local one; a too-small value anchored the
+	// menu over the header.
+	return a.withGitBranchMenu(gtx, a.gitBranchListTop(gtx), content)
+}
+
+// gitBranchListTop returns the panel-local y of the branch list's top edge: the
+// sidebar's "分支" header plus the divider under it. The header is measured
+// while it lays out (see gitSidebar) and reused on the next frame, so a
+// taller button row or a different font cannot leave the menu anchored to a
+// stale, hard-coded offset.
+func (a *App) gitBranchListTop(gtx C) int {
+	header := a.gitBranchHeaderPx
+	if header <= 0 {
+		// First frame, before the header could be measured: its Inset 6+4
+		// around the 22dp button row.
+		header = gtx.Dp(unit.Dp(32))
+	}
+	return header + gtx.Dp(unit.Dp(1)) // divider
 }
 
 func (a *App) gitBranchRow(gtx C, row gitBranchRow) D {
@@ -249,70 +363,90 @@ func (a *App) gitMainPanel(gtx C, root, branch string, ahead, behind int, change
 		}
 	}
 	rows := a.gitRows(conflicted, staged, unstaged, busy)
-	canCommit := !busy && len(conflicted) == 0 && strings.TrimSpace(a.gitSubject.Text()) != "" && len(staged) > 0
-	// The list starts below the branch header, optional feedback block and a
-	// divider. These are fixed-height rows, so the menu can be anchored in
-	// panel-local coordinates without guessing from the pointer position.
-	listTop := gtx.Dp(unit.Dp(19))
-	if feedback != "" || errText != "" || a.gitChangesTruncated() {
-		listTop += gtx.Dp(unit.Dp(15))
+	// The rows of this frame. A Shift+Click reads them to turn the range
+	// between two indexes into row keys; nothing may modify them below.
+	a.gitListRows = rows
+	canCommit := !busy && len(conflicted) == 0 && strings.TrimSpace(a.gitSubject.Text()) != "" &&
+		(len(staged) > 0 || a.gitAmend)
+	// The list starts below the branch header, the divider and the optional
+	// feedback block. The context menus are drawn at panel level, so this offset
+	// is the anchor that turns a list-local click position into a panel-local
+	// menu position. The header height is measured while it lays out and reused
+	// on the next frame, so a header that changes height (taller button row,
+	// different font) cannot leave the menus anchored to a stale offset.
+	listTop := a.gitHeaderPx
+	if listTop <= 0 {
+		listTop = gtx.Dp(unit.Dp(29))
+	} else {
+		listTop += gtx.Dp(unit.Dp(1)) // divider
+	}
+	feedbackLines := 0
+	if feedback != "" {
+		feedbackLines++
+	}
+	if errText != "" {
+		feedbackLines++
+	}
+	if a.gitChangesTruncated() {
+		feedbackLines++
+	}
+	if feedbackLines > 0 {
+		// One 10sp line plus the block's bottom padding.
+		listTop += gtx.Dp(unit.Dp(2 + 15*feedbackLines))
 	}
 	content := func(gtx C) D {
 		return layout.Flex{Axis: layout.Vertical}.Layout(gtx,
 			layout.Rigid(func(gtx C) D {
-				return layout.Inset{Left: unit.Dp(16), Right: unit.Dp(12), Top: unit.Dp(4), Bottom: unit.Dp(2)}.Layout(gtx, func(gtx C) D {
-					return layout.Flex{Axis: layout.Horizontal, Alignment: layout.Middle}.Layout(gtx,
-						layout.Rigid(func(gtx C) D {
-							d := gtx.Dp(unit.Dp(12))
-							gtx.Constraints = layout.Exact(image.Pt(d, d))
-							a.drawGitIcon(gtx, image.Pt(d, d), a.ui.Accent)
-							return D{Size: image.Pt(d, d)}
-						}),
-						layout.Rigid(func(gtx C) D { return D{Size: image.Pt(gtx.Dp(7), 0)} }),
-						layout.Rigid(a.txt(branch, 12.5, a.ui.Text, 500).Layout),
-						layout.Rigid(func(gtx C) D {
-							if ahead == 0 && behind == 0 {
-								return D{}
-							}
-							sync := ""
-							if ahead > 0 {
-								sync += "↑" + itoa(ahead)
-							}
-							if behind > 0 {
-								if sync != "" {
-									sync += " "
+				d := a.gitHeaderSecondary(gtx, func(gtx C) D {
+					return layout.Inset{Left: unit.Dp(16), Right: unit.Dp(12), Top: unit.Dp(4), Bottom: unit.Dp(2)}.Layout(gtx, func(gtx C) D {
+						return layout.Flex{Axis: layout.Horizontal, Alignment: layout.Middle}.Layout(gtx,
+							layout.Rigid(func(gtx C) D {
+								d := gtx.Dp(unit.Dp(12))
+								gtx.Constraints = layout.Exact(image.Pt(d, d))
+								a.drawGitIcon(gtx, image.Pt(d, d), a.ui.Accent)
+								return D{Size: image.Pt(d, d)}
+							}),
+							layout.Rigid(func(gtx C) D { return D{Size: image.Pt(gtx.Dp(7), 0)} }),
+							layout.Rigid(a.txt(branch, 12.5, a.ui.Text, 500).Layout),
+							layout.Rigid(func(gtx C) D {
+								if ahead == 0 && behind == 0 {
+									return D{}
 								}
-								sync += "↓" + itoa(behind)
-							}
-							return layout.Inset{Left: unit.Dp(8)}.Layout(gtx, a.txt(sync, 10.5, a.ui.Accent, 500).Layout)
-						}),
-						layout.Rigid(func(gtx C) D {
-							if !loading {
-								return D{}
-							}
-							return layout.Inset{Left: unit.Dp(8)}.Layout(gtx, a.txt("读取中…", 10, a.ui.TextFaint, 400).Layout)
-						}),
-						layout.Flexed(1, flexFill),
-						layout.Rigid(func(gtx C) D {
-							return a.gitSmallButton(gtx, "git.scm.history", "历史", !busy, func() {
-								a.gitHistoryMode = true
-								a.refreshGitHistory(true)
-							})
-						}),
-						layout.Rigid(func(gtx C) D { return D{Size: image.Pt(gtx.Dp(4), 0)} }),
-						layout.Rigid(func(gtx C) D {
-							return a.gitSmallButton(gtx, "git.fetch", "获取", !busy, a.gitFetch)
-						}),
-						layout.Rigid(func(gtx C) D { return D{Size: image.Pt(gtx.Dp(2), 0)} }),
-						layout.Rigid(func(gtx C) D {
-							return a.gitSmallButton(gtx, "git.pull", "拉取", !busy, a.gitPull)
-						}),
-						layout.Rigid(func(gtx C) D { return D{Size: image.Pt(gtx.Dp(2), 0)} }),
-						layout.Rigid(func(gtx C) D {
-							return a.gitSmallButton(gtx, "git.push", "推送", !busy, a.gitPush)
-						}),
-					)
+								sync := ""
+								if ahead > 0 {
+									sync += "↑" + itoa(ahead)
+								}
+								if behind > 0 {
+									if sync != "" {
+										sync += " "
+									}
+									sync += "↓" + itoa(behind)
+								}
+								return layout.Inset{Left: unit.Dp(8)}.Layout(gtx, a.txt(sync, 10.5, a.ui.Accent, 500).Layout)
+							}),
+							layout.Rigid(func(gtx C) D {
+								if !loading {
+									return D{}
+								}
+								return layout.Inset{Left: unit.Dp(8)}.Layout(gtx, a.txt("读取中…", 10, a.ui.TextFaint, 400).Layout)
+							}),
+							layout.Flexed(1, flexFill),
+							layout.Rigid(func(gtx C) D {
+								return a.gitSmallButton(gtx, "git.fetch", "获取", !busy, a.gitFetch)
+							}),
+							layout.Rigid(func(gtx C) D { return D{Size: image.Pt(gtx.Dp(2), 0)} }),
+							layout.Rigid(func(gtx C) D {
+								return a.gitSmallButton(gtx, "git.pull", "拉取", !busy, a.gitPull)
+							}),
+							layout.Rigid(func(gtx C) D { return D{Size: image.Pt(gtx.Dp(2), 0)} }),
+							layout.Rigid(func(gtx C) D {
+								return a.gitSmallButton(gtx, "git.push", "推送", !busy, a.gitPush)
+							}),
+						)
+					})
 				})
+				a.gitHeaderPx = d.Size.Y
+				return d
 			}),
 			layout.Rigid(func(gtx C) D {
 				truncated := a.gitChangesTruncated()
@@ -354,6 +488,14 @@ func (a *App) gitMainPanel(gtx C, root, branch string, ahead, behind int, change
 				return a.gitListStack(gtx, rows, root, busy)
 			}),
 			layout.Rigid(func(gtx C) D {
+				n := a.gitSelCount()
+				if n == 0 {
+					return D{}
+				}
+				return layout.Inset{Left: unit.Dp(20), Right: unit.Dp(12), Top: unit.Dp(3), Bottom: unit.Dp(3)}.Layout(gtx,
+					a.txt(fmt.Sprintf("已选择 %d 项：右键可批量暂存 / 取消暂存 / 丢弃；单击任意行取消选择", n), 9.5, a.ui.Accent, 400).Layout)
+			}),
+			layout.Rigid(func(gtx C) D {
 				if len(conflicted) == 0 {
 					return D{}
 				}
@@ -374,6 +516,8 @@ func (a *App) gitCommitBox(gtx C, staged []gitChange, conflicts int, busy, canCo
 			}),
 			layout.Rigid(func(gtx C) D { return D{Size: image.Pt(0, gtx.Dp(4))} }),
 			layout.Rigid(func(gtx C) D { return a.gitBodyField(gtx) }),
+			layout.Rigid(func(gtx C) D { return D{Size: image.Pt(0, gtx.Dp(4))} }),
+			layout.Rigid(func(gtx C) D { return a.gitAmendToggle(gtx) }),
 			layout.Rigid(func(gtx C) D { return D{Size: image.Pt(0, gtx.Dp(6))} }),
 			layout.Rigid(func(gtx C) D {
 				return layout.Flex{Axis: layout.Horizontal, Alignment: layout.Middle}.Layout(gtx,
@@ -438,12 +582,9 @@ func (a *App) gitRows(conflicted, staged, unstaged []gitChange, busy bool) []git
 }
 
 func (a *App) gitListRow(gtx C, row gitListRow, repoRoot string, busy bool) D {
-	rowH := gtx.Dp(unit.Dp(26))
 	if row.header {
-		rowH = gtx.Dp(unit.Dp(24))
-	}
-	gtx.Constraints = layout.Exact(image.Pt(gtx.Constraints.Max.X, rowH))
-	if row.header {
+		rowH := gtx.Dp(unit.Dp(24))
+		gtx.Constraints = layout.Exact(image.Pt(gtx.Constraints.Max.X, rowH))
 		return layout.Inset{Left: unit.Dp(18), Right: unit.Dp(10)}.Layout(gtx, func(gtx C) D {
 			return layout.Flex{Axis: layout.Horizontal, Alignment: layout.Middle}.Layout(gtx,
 				layout.Rigid(a.txt(row.label, 10.5, a.ui.TextDim, 600).Layout),
@@ -454,54 +595,133 @@ func (a *App) gitListRow(gtx C, row gitListRow, repoRoot string, busy bool) D {
 					if row.actionLabel == "" {
 						return D{}
 					}
-					return a.gitSmallButton(gtx, fmt.Sprintf("git.section.%d", row.index), row.actionLabel, row.actionEnabled, row.action)
+					return a.gitSmallButton(gtx, fmt.Sprintf("git.section.%s\x00%d", row.label, row.count), row.actionLabel, row.actionEnabled, row.action)
 				}),
 			)
 		})
 	}
 	ch := row.change
-	clk := a.ensurePalClick(6000 + row.index)
+	baseH := gtx.Dp(unit.Dp(26))
+	rowWidget := func(gtx C) D {
+		gtx.Constraints = layout.Exact(image.Pt(gtx.Constraints.Max.X, baseH))
+		clk := a.overlayAction(gitRowKey(ch, row.staged))
+		return clickable(gtx, clk, 0, func(gtx C) D {
+			if clickedState(clk) {
+				a.gitMenu = false
+				a.gitBranchMenu = false
+				a.gitHunkMenu = false
+				a.gitHeaderMenu = false
+				a.gitStashMenu = false
+				// A plain click expands the row's diff in place (S1); the floating
+				// overlay stays available from the row's context menu. Ctrl/Shift
+				// build the multi-selection instead (see git_multiselect.go).
+				a.gitRowClicked(row.index, ch, row.staged, clickedModifiers(clk))
+			}
+			hovered := clk.Hovered()
+			bg := color.NRGBA{}
+			switch {
+			case a.gitRowSelected(ch, row.staged):
+				bg = withAlpha(a.ui.Accent, 42)
+			case a.gitSelectedPath == ch.Path:
+				bg = a.ui.Surface2
+			case hovered:
+				bg = a.ui.Surface3
+			}
+			fillRRect(gtx, image.Rect(5, 1, gtx.Constraints.Max.X-6, baseH-1), bg, float32(gtx.Dp(unit.Dp(5))))
+			return layout.Inset{Left: unit.Dp(16), Right: unit.Dp(10)}.Layout(gtx, func(gtx C) D {
+				return layout.Flex{Axis: layout.Horizontal, Alignment: layout.Middle}.Layout(gtx,
+					layout.Rigid(func(gtx C) D {
+						d := gtx.Dp(unit.Dp(13))
+						gtx.Constraints = layout.Exact(image.Pt(d, d))
+						a.drawTreeFileIcon(gtx, ch.Path, image.Pt(d, d), gitCodeColor(a, ch.Code()))
+						return D{Size: image.Pt(d, d)}
+					}),
+					layout.Rigid(func(gtx C) D { return D{Size: image.Pt(gtx.Dp(6), 0)} }),
+					layout.Rigid(func(gtx C) D { return a.gitStatusBadge(gtx, ch.Code()) }),
+					layout.Rigid(func(gtx C) D { return D{Size: image.Pt(gtx.Dp(7), 0)} }),
+					layout.Flexed(1, func(gtx C) D {
+						l := a.txt(ch.DisplayPath(), 11, a.ui.TextDim, 400)
+						l.MaxLines = 1
+						return l.Layout(gtx)
+					}),
+					layout.Rigid(func(gtx C) D {
+						// Exactly one hover action (S0): stage/unstage. Every
+						// other operation stays in the right-click menu.
+						// Conflict rows are resolved through that menu; a raw
+						// `git add` would mark them resolved without the marker
+						// check.
+						if row.conflict || !hovered {
+							return D{}
+						}
+						if row.staged {
+							return a.gitSmallButton(gtx, "git.unstage."+ch.Path, "取消暂存", !busy,
+								func() { a.gitStage(ch.Path, ch.OrigPath, false) })
+						}
+						return a.gitSmallButton(gtx, "git.stage."+ch.Path, "暂存", !busy,
+							func() { a.gitStage(ch.Path, ch.OrigPath, true) })
+					}),
+				)
+			})
+		})
+	}
+	if !a.gitInlineOpen(ch.Path, row.staged) {
+		return rowWidget(gtx)
+	}
+	return layout.Flex{Axis: layout.Vertical}.Layout(gtx,
+		layout.Rigid(rowWidget),
+		layout.Rigid(func(gtx C) D { return a.gitInlineDiffBlock(gtx, ch, row.staged) }),
+	)
+}
+
+// gitStatusBadge renders the porcelain status code as a small tinted pill.
+func (a *App) gitStatusBadge(gtx C, code string) D {
+	w := gtx.Dp(unit.Dp(24))
+	h := gtx.Dp(unit.Dp(17))
+	gtx.Constraints = layout.Exact(image.Pt(w, h))
+	if code != "" && code != "?" {
+		col := gitCodeColor(a, code)
+		fillRRect(gtx, image.Rect(1, 0, w-1, h), withAlpha(col, 30), float32(gtx.Dp(unit.Dp(4))))
+	}
+	return layout.Center.Layout(gtx, func(gtx C) D {
+		return a.txt(code, 9.5, gitCodeColor(a, code), 600).Layout(gtx)
+	})
+}
+
+// gitAmendToggle is the "amend last commit" checkbox of the commit box. When
+// it turns on, the previous commit message is fetched and prefilled (S3).
+func (a *App) gitAmendToggle(gtx C) D {
+	clk := a.overlayAction("git.amend")
 	return clickable(gtx, clk, 0, func(gtx C) D {
 		if clickedState(clk) {
-			a.gitMenu = false
-			a.gitBranchMenu = false
-			a.openFile(filepath.Join(repoRoot, ch.Path))
-			a.showDrawer = false
+			a.toggleGitAmend()
 		}
-		bg := color.NRGBA{}
-		if a.gitSelectedPath == ch.Path {
-			bg = a.ui.Surface2
-		} else if clk.Hovered() {
-			bg = a.ui.Surface3
-		}
-		fillRRect(gtx, image.Rect(5, 1, gtx.Constraints.Max.X-6, rowH-1), bg, float32(gtx.Dp(unit.Dp(5))))
-		return layout.Inset{Left: unit.Dp(16), Right: unit.Dp(10)}.Layout(gtx, func(gtx C) D {
-			return layout.Flex{Axis: layout.Horizontal, Alignment: layout.Middle}.Layout(gtx,
-
-				layout.Rigid(func(gtx C) D {
-					gtx.Constraints = layout.Exact(image.Pt(gtx.Dp(unit.Dp(22)), gtx.Constraints.Max.Y))
-					return a.txt(ch.Code(), 10.5, gitCodeColor(a, ch.Code()), 600).Layout(gtx)
-				}),
-				layout.Rigid(func(gtx C) D { return D{Size: image.Pt(gtx.Dp(5), 0)} }),
-				layout.Flexed(1, func(gtx C) D {
-					return a.txt(ch.DisplayPath(), 11, a.ui.TextDim, 400).Layout(gtx)
-				}),
-				layout.Rigid(func(gtx C) D {
-					// Conflict rows are resolved through the context menu; a
-					// raw `git add` here would mark them resolved without the
-					// marker check.
-					if row.conflict {
-						return D{}
-					}
-					if row.staged {
-						return a.gitSmallButton(gtx, fmt.Sprintf("git.unstage.%d", row.index), "−", !busy,
-							func() { a.gitStage(ch.Path, ch.OrigPath, false) })
-					}
-					return a.gitSmallButton(gtx, fmt.Sprintf("git.stage.%d", row.index), "+", !busy,
-						func() { a.gitStage(ch.Path, "", true) })
-				}),
-			)
-		})
+		box := gtx.Dp(unit.Dp(14))
+		return layout.Flex{Axis: layout.Horizontal, Alignment: layout.Middle}.Layout(gtx,
+			layout.Rigid(func(gtx C) D {
+				gtx.Constraints = layout.Exact(image.Pt(box, box))
+				fillRRect(gtx, image.Rect(0, 0, box, box), a.ui.Surface3, float32(gtx.Dp(unit.Dp(3))))
+				if a.gitAmend {
+					fillRRect(gtx, image.Rect(0, 0, box, box), a.ui.Accent, float32(gtx.Dp(unit.Dp(3))))
+					layout.Center.Layout(gtx, a.txt("✓", 9.5, a.ui.BgDeep, 700).Layout)
+				}
+				return D{Size: image.Pt(box, box)}
+			}),
+			layout.Rigid(func(gtx C) D { return D{Size: image.Pt(gtx.Dp(6), 0)} }),
+			layout.Rigid(func(gtx C) D {
+				col := a.ui.TextDim
+				if a.gitAmend {
+					col = a.ui.Text
+				}
+				return a.txt("修订上次提交", 10.5, col, 500).Layout(gtx)
+			}),
+			layout.Rigid(func(gtx C) D {
+				if !a.gitAmend {
+					return D{}
+				}
+				return layout.Inset{Left: unit.Dp(10)}.Layout(gtx,
+					a.txt("将回填上次提交信息", 9.5, a.ui.TextFaint, 400).Layout)
+			}),
+		)
 	})
 }
 

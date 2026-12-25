@@ -42,6 +42,10 @@ type Editor struct {
 	gutterGap unit.Dp
 	// gutterManager manages multiple gutter providers (line numbers, breakpoints, etc.)
 	gutterManager *gutter.Manager
+	// gutterColorsCache memoises gutterColors for gutterColorsFor, the
+	// palette it was derived from.
+	gutterColorsCache *gutter.GutterColors
+	gutterColorsFor   *color.ColorPalette
 	// hooks
 	onPaste         BeforePasteHook
 	onEnterHook     EnterHook
@@ -223,16 +227,19 @@ func (e *Editor) Layout(gtx layout.Context, lt *text.Shaper) layout.Dimensions {
 					e.pending = append(e.pending, GutterEventWrapper{Event: evt})
 				}
 
+				// Paint provider-based line highlights (full-width) BEFORE the
+				// gutter providers so line numbers stay readable on top of the
+				// band. Previously the highlight was painted after the gutter
+				// layout and covered the current line's number completely.
+				highlights := e.gutterManager.CollectHighlights()
+				e.paintProviderHighlights(gtx, ctx, highlights)
+
 				dims := layout.Inset{Right: max(0, e.gutterGap)}.Layout(gtx,
 					func(gtx layout.Context) layout.Dimensions {
 						return e.gutterManager.Layout(gtx, ctx)
 					})
 
 				e.gutterWidth = dims.Size.X
-
-				// Paint provider-based line highlights (full-width, behind content)
-				highlights := e.gutterManager.CollectHighlights()
-				e.paintProviderHighlights(gtx, ctx, highlights)
 				return dims
 			}
 

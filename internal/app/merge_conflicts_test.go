@@ -112,6 +112,9 @@ func TestMergeEditorSaveIntegration(t *testing.T) {
 	a.gitMu.Lock()
 	a.gitRoot = repo
 	a.gitMu.Unlock()
+	// The merge save stages via the trust-gated git pipeline (A4); trust the
+	// fixture repo so the integration test exercises the real staging path.
+	a.trustGitRepo(repo)
 	a.openMergeEditor(gitChange{Path: "main.go", Index: 'U', Worktree: 'U'})
 	deadline := time.Now().Add(8 * time.Second)
 	for !a.mergeOpen && time.Now().Before(deadline) {

@@ -302,7 +302,11 @@ func (lf *largeFile) chunk(id int64) ([]byte, error) {
 	data := buf[:n]
 	if len(lf.order) >= largeChunkCache {
 		oldest := lf.order[0]
-		lf.order = lf.order[1:]
+		// Copy down instead of re-slicing: repeated re-slices walk the backing
+		// array until append forces an allocation and old entries leak along
+		// the way.
+		copy(lf.order, lf.order[1:])
+		lf.order = lf.order[:len(lf.order)-1]
 		delete(lf.chunks, oldest)
 	}
 	lf.chunks[id] = data

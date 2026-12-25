@@ -353,7 +353,6 @@ func (a *App) applyChosenImport(tabPath, importPath, alias string) {
 		return
 	}
 	text = a.insertImportBlock(tab, block, off, n)
-	tab.Scan = goScanDiagnostics(text)
 	a.updateTabSyntaxText(tab, text)
 	a.changeInLSPText(tab, text)
 	a.updateProblems()

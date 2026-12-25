@@ -288,7 +288,7 @@ func TestLSPUnavailableStatus(t *testing.T) {
 	service.mu.Lock()
 	epoch := service.stopEpoch
 	service.mu.Unlock()
-	if !service.attachClient(lsp.Dial(nil), epoch) {
+	if !service.attachClient(lsp.Dial(nil), epoch, service.workspaceRoot, service.configuredGopls) {
 		t.Fatal("attachClient rejected a fresh client")
 	}
 	if got := app.lspUnavailableStatus("转到定义"); !strings.Contains(got, "正在启动") {
@@ -370,7 +370,7 @@ func TestCodeActionItems(t *testing.T) {
 		{Title: "Run test", Command: &lsp.Command{Title: "Run test", Command: "gopls.run_tests"}},
 		{Title: "Nothing"},
 	}
-	items := app.codeActionItems(actions)
+	items := app.codeActionItems(actions, nil)
 	if len(items) != 3 {
 		t.Fatalf("codeActionItems returned %d items, want 3", len(items))
 	}
@@ -411,7 +411,7 @@ func TestApplyWorkspaceEditSkipsStaleVersion(t *testing.T) {
 	// The service has never opened (or versioned) the document, so the version
 	// check cannot pass and the edit must be skipped rather than applied to a
 	// buffer the server did not compute it against.
-	applied, skipped := app.applyWorkspaceEdit(edit)
+	applied, skipped := app.applyWorkspaceEdit(edit, nil)
 	if applied != 0 || skipped != 1 {
 		t.Fatalf("applyWorkspaceEdit = (%d, %d), want (0, 1)", applied, skipped)
 	}

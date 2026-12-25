@@ -3,6 +3,7 @@ package syntax
 import (
 	"sort"
 
+	"gioui.org/op"
 	"github.com/oligo/gvcode/color"
 	"github.com/oligo/gvcode/internal/layout"
 	"github.com/oligo/gvcode/internal/painter"
@@ -19,6 +20,18 @@ type TextTokens struct {
 	tokens      []TokenStyle
 	colorScheme *ColorScheme
 	splitter    lineSplitter
+	// queryBuf backs the slice QueryRange returns. Split is its only caller
+	// and it is done with the result before it queries the next line, so one
+	// buffer serves every visible line of a frame instead of allocating one
+	// slice per line.
+	queryBuf []TokenStyle
+	// colorOps caches the encoded op per palette index. The palette hands
+	// colours out by value and Color.Op memoises on its receiver, so every
+	// styled run memoised on its own copy and none of them ever hit: each
+	// one allocated a private op.Ops and recorded into it, on every line of
+	// every frame. The cache is bounded by the size of the scheme.
+	colorOps   []op.CallOp
+	colorOpsOK []bool
 }
 
 func NewTextTokens(scheme *ColorScheme) *TextTokens {
@@ -58,9 +71,33 @@ func (t *TextTokens) GetColor(colorID int) color.Color {
 	return t.colorScheme.GetColor(colorID)
 }
 
+// colorOp returns the encoded op for a palette index, encoding it once.
+//
+// The op is recorded into a private op.Ops that nothing else writes to, so it
+// stays valid for the lifetime of this TextTokens and can be handed to every
+// run that uses the same colour.
+func (t *TextTokens) colorOp(colorID int) op.CallOp {
+	if colorID < 0 {
+		return op.CallOp{}
+	}
+	for colorID >= len(t.colorOps) {
+		t.colorOps = append(t.colorOps, op.CallOp{})
+		t.colorOpsOK = append(t.colorOpsOK, false)
+	}
+	if !t.colorOpsOK[colorID] {
+		c := t.colorScheme.GetColor(colorID)
+		t.colorOps[colorID] = c.Op(nil)
+		t.colorOpsOK[colorID] = true
+	}
+	return t.colorOps[colorID]
+}
+
 // Query tokens for rune range. start and end are in runes. start is inclusive
 // and end is exclusive. This method assumes the tokens are sorted by start or end
 // in ascending order.
+//
+// The returned slice is only valid until the next call: it is backed by a
+// buffer the receiver reuses.
 func (t *TextTokens) QueryRange(start, end int) []TokenStyle {
 	if len(t.tokens) == 0 || start >= end {
 		return nil
@@ -77,7 +114,7 @@ func (t *TextTokens) QueryRange(start, end int) []TokenStyle {
 		return nil
 	}
 
-	var result []TokenStyle
+	result := t.queryBuf[:0]
 	for i := firstIdx; i < len(t.tokens); i++ {
 		token := t.tokens[i]
 		if token.Start < end {
@@ -88,6 +125,7 @@ func (t *TextTokens) QueryRange(start, end int) []TokenStyle {
 			break
 		}
 	}
+	t.queryBuf = result
 	return result
 }
 

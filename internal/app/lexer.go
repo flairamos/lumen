@@ -3,8 +3,8 @@ package app
 import (
 	"go/scanner"
 	"go/token"
-	"regexp"
 	"strings"
+	"sync"
 	"unicode/utf8"
 
 	"github.com/oligo/gvcode/textstyle/syntax"
@@ -28,8 +28,6 @@ var goBuiltinTypes = map[string]bool{
 	"uint32": true, "uint64": true, "uintptr": true,
 }
 
-var runMarkerRE = regexp.MustCompile(`(?m)^func\s+(main|(Test|Benchmark)[A-Za-z0-9_]*)\s*\(`)
-
 type scanToken struct {
 	off  int
 	end  int
@@ -37,19 +35,74 @@ type scanToken struct {
 	lit  string
 }
 
-// goSyntaxTokens tokenizes Go source and maps it to gvcode syntax scopes.
-// It uses the standard library scanner so keywords, literals and comments are
-// exact; identifiers get a light contextual classification.
-func goSyntaxTokens(src string) []syntax.Token {
+// isASCII reports whether s contains only single-byte runes. The lexer uses
+// it to skip the byte-to-rune index table (8 bytes per source byte) for the
+// common case of ASCII Go files, where byte offsets and rune offsets are equal.
+func isASCII(s string) bool {
+	for i := 0; i < len(s); i++ {
+		if s[i] >= utf8.RuneSelf {
+			return false
+		}
+	}
+	return true
+}
+
+// goScanScratch holds the two large temporary buffers of one scanner pass: the
+// byte copy handed to go/scanner and the raw token slice. Growing the raw slice
+// from nil on every keystroke churned several megabytes for a 1200-line file
+// (capacity roughly doubles per growth step); reusing one scratch buffer keeps
+// the steady-state allocation to the returned token slice only. A sync.Pool
+// was tried first, but the garbage collector drops pooled buffers regularly,
+// bringing the multi-megabyte growth back on every GC cycle.
+type goScanScratch struct {
+	src []byte
+	raw []scanToken
+}
+
+var (
+	goScanMu  sync.Mutex
+	goScanBuf goScanScratch
+)
+
+// analyzeGoSource scans src once. When wantTokens is true it also classifies
+// the tokens for syntax highlighting. A keystroke needs both the tokens and
+// the scanner diagnostics, so sharing one pass halves the scan work over the
+// whole buffer compared with calling goSyntaxTokens and goScanDiagnostics
+// separately.
+func analyzeGoSource(src string, wantTokens bool) ([]syntax.Token, []scanDiagnostic) {
+	goScanMu.Lock()
+	defer goScanMu.Unlock()
+	sc := &goScanBuf
+	if cap(sc.src) < len(src) {
+		sc.src = make([]byte, len(src))
+	} else {
+		sc.src = sc.src[:len(src)]
+	}
+	copy(sc.src, src)
+	raw := sc.raw[:0]
 	fset := token.NewFileSet()
 	file := fset.AddFile("", -1, len(src))
+	var diags []scanDiagnostic
 	var s scanner.Scanner
-	s.Init(file, []byte(src), func(token.Position, string) {}, scanner.ScanComments)
-	var raw []scanToken
+	s.Init(file, sc.src, func(pos token.Position, msg string) {
+		// token.Position.Column counts bytes, but every consumer of
+		// scanDiagnostic (caret placement, squiggle offsets, the problems
+		// drawer) works in rune columns. Convert against the reported line so
+		// an error after CJK text lands on the right character.
+		col := pos.Column
+		if pos.Offset >= 0 && pos.Offset <= len(src) {
+			lineStart := strings.LastIndexByte(src[:pos.Offset], '\n') + 1
+			col = utf8.RuneCountInString(src[lineStart:pos.Offset]) + 1
+		}
+		diags = append(diags, scanDiagnostic{Line: pos.Line, Col: col, Message: msg})
+	}, scanner.ScanComments)
 	for {
 		pos, tok, lit := s.Scan()
 		if tok == token.EOF {
 			break
+		}
+		if !wantTokens {
+			continue
 		}
 		off := file.Offset(pos)
 		end := off + len(lit)
@@ -66,8 +119,48 @@ func goSyntaxTokens(src string) []syntax.Token {
 		}
 		raw = append(raw, scanToken{off: off, end: end, kind: tok, lit: lit})
 	}
-	byteToRune := runeIndexTable(src)
-	runeAt := func(byteOff int) int { return byteToRune[clampInt(byteOff, 0, len(src))] }
+	var tokens []syntax.Token
+	if wantTokens {
+		tokens = buildGoSyntaxTokens(src, raw)
+	}
+	// The scanner literals are copied strings and buildGoSyntaxTokens does not
+	// retain the raw slice, so both buffers can be reused once the call ends.
+	// Oversized buffers (very large files) are dropped rather than pinned.
+	if cap(sc.src) > 4<<20 || cap(raw) > 1<<20 {
+		sc.src, sc.raw = nil, nil
+	} else {
+		sc.raw = raw[:0]
+	}
+	return tokens, diags
+}
+
+// goAnalyzeSource returns both syntax tokens and scanner diagnostics from a
+// single pass over src.
+func goAnalyzeSource(src string) ([]syntax.Token, []scanDiagnostic) {
+	return analyzeGoSource(src, true)
+}
+
+// goSyntaxTokens tokenizes Go source and maps it to gvcode syntax scopes.
+// It uses the standard library scanner so keywords, literals and comments are
+// exact; identifiers get a light contextual classification.
+func goSyntaxTokens(src string) []syntax.Token {
+	tokens, _ := goAnalyzeSource(src)
+	return tokens
+}
+
+// buildGoSyntaxTokens classifies already-scanned tokens into style scopes.
+func buildGoSyntaxTokens(src string, raw []scanToken) []syntax.Token {
+	var table []int
+	if !isASCII(src) {
+		table = runeIndexTable(src)
+	}
+	runeAt := func(byteOff int) int {
+		byteOff = clampInt(byteOff, 0, len(src))
+		if table == nil {
+			return byteOff
+		}
+		return table[byteOff]
+	}
 
 	out := make([]syntax.Token, 0, len(raw))
 	fields := goStructFieldTokens(raw)
@@ -400,21 +493,82 @@ func importPackageName(lit string) string {
 // runMarkers finds runnable lines: func main, TestXxx and BenchmarkXxx.
 // Benchmarks are tagged separately because they need `go test -bench`, not
 // `-run` (which matches no benchmark and silently passes).
+//
+// It walks line starts by hand instead of running a multiline regexp over the
+// whole buffer: the regexp engine used to be the single hottest cost of the
+// keystroke path on large files.
 func runMarkers(src string) map[int]runMarker {
-	out := map[int]runMarker{}
-	for _, m := range runMarkerRE.FindAllStringSubmatchIndex(src, -1) {
-		line := strings.Count(src[:m[0]], "\n")
-		name := src[m[2]:m[3]]
-		kind := "run"
-		switch {
-		case strings.HasPrefix(name, "Benchmark"):
-			kind = "bench"
-		case name != "main":
-			kind = "test"
+	if !strings.Contains(src, "func") {
+		return nil
+	}
+	var out map[int]runMarker
+	line := 0
+	for start := 0; start <= len(src); {
+		rest := src[start:]
+		text := rest
+		next := len(src) + 1
+		if nl := strings.IndexByte(rest, '\n'); nl >= 0 {
+			text = rest[:nl]
+			next = start + nl + 1
 		}
-		out[line] = runMarker{Name: name, Kind: kind}
+		if name, ok := runnableFuncDecl(text); ok {
+			kind := "run"
+			switch {
+			case strings.HasPrefix(name, "Benchmark"):
+				kind = "bench"
+			case name != "main":
+				kind = "test"
+			}
+			if out == nil {
+				out = make(map[int]runMarker, 4)
+			}
+			out[line] = runMarker{Name: name, Kind: kind}
+		}
+		line++
+		if next > len(src) {
+			break
+		}
+		start = next
 	}
 	return out
+}
+
+// runnableFuncDecl reports the function name when line starts a matching
+// declaration: `func main(`, `func TestXxx(` or `func BenchmarkXxx(`.
+func runnableFuncDecl(line string) (string, bool) {
+	line = strings.TrimSuffix(line, "\r")
+	if len(line) < 6 || !strings.HasPrefix(line, "func") {
+		return "", false
+	}
+	i := 4
+	if line[i] != ' ' && line[i] != '\t' {
+		return "", false
+	}
+	for i < len(line) && (line[i] == ' ' || line[i] == '\t') {
+		i++
+	}
+	start := i
+	for i < len(line) && isIdentByte(line[i]) {
+		i++
+	}
+	if i == start {
+		return "", false
+	}
+	name := line[start:i]
+	if name != "main" && !strings.HasPrefix(name, "Test") && !strings.HasPrefix(name, "Benchmark") {
+		return "", false
+	}
+	for i < len(line) && (line[i] == ' ' || line[i] == '\t') {
+		i++
+	}
+	if i >= len(line) || line[i] != '(' {
+		return "", false
+	}
+	return name, true
+}
+
+func isIdentByte(b byte) bool {
+	return b == '_' || b >= '0' && b <= '9' || b >= 'a' && b <= 'z' || b >= 'A' && b <= 'Z'
 }
 
 type runMarker struct {
@@ -428,29 +582,12 @@ type scanDiagnostic struct {
 	Message   string
 }
 
+// goScanDiagnostics converts go/scanner errors into problems for the editor.
+// Callers that also need syntax tokens should use goAnalyzeSource instead so
+// the buffer is scanned once.
 func goScanDiagnostics(src string) []scanDiagnostic {
-	fset := token.NewFileSet()
-	file := fset.AddFile("", -1, len(src))
-	var out []scanDiagnostic
-	var s scanner.Scanner
-	s.Init(file, []byte(src), func(pos token.Position, msg string) {
-		// token.Position.Column counts bytes, but every consumer of
-		// scanDiagnostic (caret placement, squiggle offsets, the problems
-		// drawer) works in rune columns. Convert against the reported line so
-		// an error after CJK text lands on the right character.
-		col := pos.Column
-		if pos.Offset >= 0 && pos.Offset <= len(src) {
-			lineStart := strings.LastIndexByte(src[:pos.Offset], '\n') + 1
-			col = utf8.RuneCountInString(src[lineStart:pos.Offset]) + 1
-		}
-		out = append(out, scanDiagnostic{Line: pos.Line, Col: col, Message: msg})
-	}, scanner.ScanComments)
-	for {
-		_, tok, _ := s.Scan()
-		if tok == token.EOF {
-			return out
-		}
-	}
+	_, diags := analyzeGoSource(src, false)
+	return diags
 }
 
 // runeIndexTable maps every byte offset in src to the index of the rune that

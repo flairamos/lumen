@@ -5,6 +5,7 @@ import (
 	"image/color"
 
 	"gioui.org/font"
+	"gioui.org/io/key"
 	"gioui.org/io/pointer"
 	"gioui.org/layout"
 	"gioui.org/op"
@@ -20,36 +21,37 @@ type (
 	D = layout.Dimensions
 )
 
-// textOpticalShift returns the downward optical correction material.Label
-// needs so the glyph ink, rather than the font line box, sits centered in its
-// row. Latin/CJK line boxes carry most leading below the ink, which made text
-// look 2–4px high in pills, chips and the status band.
-func textOpticalShift(gtx C, size unit.Sp) int {
-	return int(float32(gtx.Sp(size)) * 0.28)
-}
+// eventTag is the type of every Gio event tag the app owns.
+//
+// It must never be a zero-size type. Gio keys its handler table by the tag
+// pointer, and Go is free to give two zero-size variables the same address —
+// two struct{} fields of one struct do, and so do two &struct{}{} literals.
+// Colliding tags collapse into a single handler: their hit areas merge,
+// addHandler de-duplicates them, an event is delivered once and consumed, and
+// every other filter on that address silently never fires. That is what made
+// a press on a context-menu card read as an outside press. A one-byte type
+// gives each field and each new() a distinct address.
+type eventTag byte
 
-// uiLabel wraps material.LabelStyle and applies that optical correction while
-// keeping the reported dimensions unchanged for the surrounding layout.
+// uiLabel wraps material.LabelStyle for single-line UI text.
+//
+// Alignment contract: Gio's widget.Label reports the shaped glyphs' logical
+// ascent/descent box and paints glyphs from the top of that box. When a row
+// (Flex with a fixed Min.Y height) passes its height down, a plain label
+// stretches to the full row height and its glyphs stick to the top — which is
+// what made text sit above icons and pill centres. uiLabel deliberately clears
+// the minimum height so the text keeps its natural box height; the enclosing
+// Flex{Middle} or centring macro can then align text, icons and pills on one
+// shared horizontal axis. The natural box centre already matches the optical
+// ink centre of Latin capitals and CJK ideographs within ~1px, so no glyph
+// offset is applied.
 type uiLabel struct {
 	material.LabelStyle
 }
 
 func (l uiLabel) Layout(gtx C) D {
-	// Keep the material label dimensions (parents rely on them for row height)
-	// but nudge the painted glyphs down by the optical leading correction so the
-	// ink, not the font ascent/descent box, is centered.
-	macro := op.Record(gtx.Ops)
-	dims := l.LabelStyle.Layout(gtx)
-	call := macro.Stop()
-	shift := textOpticalShift(gtx, l.TextSize)
-	if shift != 0 {
-		off := op.Offset(image.Pt(0, shift)).Push(gtx.Ops)
-		call.Add(gtx.Ops)
-		off.Pop()
-	} else {
-		call.Add(gtx.Ops)
-	}
-	return dims
+	gtx.Constraints.Min.Y = 0
+	return l.LabelStyle.Layout(gtx)
 }
 
 // txt styles a single line of UI text with the design's font faces.
@@ -62,25 +64,20 @@ func (a *App) txt(s string, size unit.Sp, col color.NRGBA, weight font.Weight) u
 	return uiLabel{LabelStyle: l}
 }
 
-// txtRaw is txt without the optical ink correction, for rows where the
-// surrounding Flex already centers the font box against a control's text.
-func (a *App) txtRaw(s string, size unit.Sp, col color.NRGBA, weight font.Weight) material.LabelStyle {
-	l := material.Label(a.th, size, trText(s))
-	l.Font = uiFont(weight)
-	l.Color = col
-	l.MaxLines = 1
-	l.Truncator = "…"
-	return l
+// txtRaw is txt without the optical wrapper; it is now the same implementation
+// and kept for call-site readability where a material.LabelStyle was expected.
+func (a *App) txtRaw(s string, size unit.Sp, col color.NRGBA, weight font.Weight) uiLabel {
+	return a.txt(s, size, col, weight)
 }
 
 // mono styles a single line of monospace text.
-func (a *App) mono(s string, size unit.Sp, col color.NRGBA) material.LabelStyle {
+func (a *App) mono(s string, size unit.Sp, col color.NRGBA) uiLabel {
 	l := material.Label(a.th, size, s)
 	l.Font = monoFont()
 	l.Color = col
 	l.MaxLines = 1
 	l.Truncator = "…"
-	return l
+	return uiLabel{LabelStyle: l}
 }
 
 // fillMax paints the whole constraint area.
@@ -106,41 +103,41 @@ func strokeRRect(gtx C, r image.Rectangle, col color.NRGBA, radius float32) {
 	paint.FillShape(gtx.Ops, col, clip.Stroke{Path: rr.Path(gtx.Ops), Width: 1}.Op())
 }
 
-// card paints surface2 with a rounded border and lays out its content inside
-// the given padding. The content is clipped to the rounded card so a list that
-// is taller than its card can never paint over the scrim beneath it.
-func (a *App) card(gtx C, w layout.Widget, pad layout.Inset, radius unit.Dp, col, border color.NRGBA) D {
-	sz := gtx.Constraints.Max
-	r := image.Rect(0, 0, sz.X, sz.Y)
-	fillRRect(gtx, r, col, float32(gtx.Dp(radius)))
-	if border.A != 0 {
-		strokeRRect(gtx, r, border, float32(gtx.Dp(radius)))
-	}
-	rr := clip.UniformRRect(r, int(gtx.Dp(radius)))
-	defer rr.Push(gtx.Ops).Pop()
-	return pad.Layout(gtx, w)
-}
-
 // frameClicked carries the click computed by clickable into the widget body.
 // Gio processes Clickable events in Clickable.Layout before the child runs, so
 // child code that calls Clicked itself always sees false; this map lets the
 // callback observe the click for the current frame.
 var frameClicked = map[*widget.Clickable]bool{}
 
+// frameClickMods holds the keyboard modifiers of the click frameClicked just
+// reported, so a body can tell a Ctrl+Click from a plain one.
+var frameClickMods = map[*widget.Clickable]key.Modifiers{}
+
 func clickedState(clk *widget.Clickable) bool { return clk != nil && frameClicked[clk] }
+
+// clickedModifiers returns the modifiers held during the frame's click on clk.
+// It is only meaningful while clickedState(clk) is true.
+func clickedModifiers(clk *widget.Clickable) key.Modifiers {
+	if clk == nil {
+		return 0
+	}
+	return frameClickMods[clk]
+}
 
 // clickable lays out w and reports clicks, with a pointing-hand cursor.
 func clickable(gtx C, clk *widget.Clickable, cursor pointer.Cursor, w layout.Widget) D {
 	if clk == nil {
 		return w(gtx)
 	}
-	if clk.Clicked(gtx) {
+	if c, ok := clk.Update(gtx); ok {
 		frameClicked[clk] = true
+		frameClickMods[clk] = c.Modifiers
 		// A click often changes visibility/state during layout; schedule one
 		// follow-up frame so the result is actually painted.
 		gtx.Execute(op.InvalidateCmd{})
 	}
 	defer delete(frameClicked, clk)
+	defer delete(frameClickMods, clk)
 	return clk.Layout(gtx, func(gtx C) D {
 		defer cursor.Add(gtx.Ops)
 		return w(gtx)
@@ -206,6 +203,26 @@ func (a *App) iconButton(gtx C, clk *widget.Clickable, glyph string, size unit.S
 		call.Add(gtx.Ops)
 		return d
 	})
+}
+
+// countPill renders a compact numeric pill used for sidebar counts, activity
+// bar badges and status chips. It sizes to its label so callers can place it
+// in flex rows without manual padding.
+func (a *App) countPill(gtx C, label string, fg, bg color.NRGBA) D {
+	macro := op.Record(gtx.Ops)
+	measure := gtx
+	measure.Constraints.Min = image.Point{}
+	dims := a.txt(label, textMicro, fg, 600).Layout(measure)
+	call := macro.Stop()
+	padX := gtx.Dp(unit.Dp(6))
+	h := gtx.Dp(unit.Dp(16))
+	w := max(dims.Size.X+padX*2, h)
+	gtx.Constraints = layout.Exact(image.Pt(w, h))
+	fillRRect(gtx, image.Rect(0, 0, w, h), bg, float32(h)/2)
+	off := op.Offset(image.Pt((w-dims.Size.X)/2, (h-dims.Size.Y)/2)).Push(gtx.Ops)
+	call.Add(gtx.Ops)
+	off.Pop()
+	return D{Size: image.Pt(w, h)}
 }
 
 // hstack builds a horizontal row with fixed spacing.

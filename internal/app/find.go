@@ -3,14 +3,18 @@ package app
 import (
 	"fmt"
 	"image"
+	"image/color"
 	"regexp"
 	"strconv"
 	"strings"
 	"unicode"
 	"unicode/utf8"
 
+	"gioui.org/io/pointer"
 	"gioui.org/layout"
+	"gioui.org/op"
 	"gioui.org/unit"
+	"gioui.org/widget"
 
 	"github.com/oligo/gvcode"
 	gvcolor "github.com/oligo/gvcode/color"
@@ -411,111 +415,211 @@ func (a *App) findOverlay(gtx C) D {
 		a.refreshFind()
 		a.selectFindMatch(0)
 	}
-	w := min(gtx.Dp(unit.Dp(720)), sz.X-gtx.Dp(unit.Dp(32)))
-	if w < gtx.Dp(unit.Dp(280)) {
-		w = gtx.Dp(unit.Dp(280))
+	maxW := max(1, sz.X)
+	avail := maxW - gtx.Dp(unit.Dp(24))
+	if avail < 1 {
+		avail = maxW
 	}
-	h := gtx.Dp(unit.Dp(64))
+	w := min(gtx.Dp(unit.Dp(680)), avail)
+	minW := gtx.Dp(unit.Dp(280))
+	if minW > maxW {
+		minW = maxW
+	}
+	if w < minW {
+		w = minW
+	}
+	h := gtx.Dp(unit.Dp(58))
 	if !a.findGoto {
-		h = gtx.Dp(unit.Dp(122))
+		h = gtx.Dp(unit.Dp(132))
 	}
-	x := sz.X - w - gtx.Dp(unit.Dp(16))
-	y := gtx.Dp(unit.Dp(92))
+	x := max(0, sz.X-w-gtx.Dp(unit.Dp(16)))
+	y := gtx.Dp(headerHeight+tabBarHeight) + gtx.Dp(unit.Dp(4))
+	field := func(gtx C, ed *widget.Editor, hint string) D {
+		return a.textField(gtx, ed, hint, 32, 9)
+	}
+	ghost := func(gtx C, clk *widget.Clickable, label string, fn func()) D {
+		return clickable(gtx, clk, pointer.CursorPointer, func(gtx C) D {
+			if clickedState(clk) {
+				fn()
+			}
+			hh := gtx.Dp(unit.Dp(26))
+			measure := gtx
+			measure.Constraints.Min = image.Point{}
+			macro := op.Record(gtx.Ops)
+			dims := layout.Inset{Left: unit.Dp(9), Right: unit.Dp(9)}.Layout(measure, func(gtx C) D {
+				gtx.Constraints.Min.Y = hh
+				return layout.Flex{Axis: layout.Horizontal, Alignment: layout.Middle}.Layout(gtx,
+					layout.Rigid(a.txt(label, textTiny, a.ui.TextDim, 500).Layout),
+				)
+			})
+			call := macro.Stop()
+			sz := image.Pt(dims.Size.X, hh)
+			gtx.Constraints = layout.Exact(sz)
+			bg := color.NRGBA{}
+			if clk.Hovered() {
+				bg = a.ui.Surface2
+			}
+			fillRRect(gtx, image.Rect(0, 0, sz.X, sz.Y), bg, float32(gtx.Dp(unit.Dp(7))))
+			off := op.Offset(image.Pt(0, (sz.Y-dims.Size.Y)/2)).Push(gtx.Ops)
+			call.Add(gtx.Ops)
+			off.Pop()
+			return D{Size: sz}
+		})
+	}
+	iconBtn := func(gtx C, id string, icon iconID, fn func()) D {
+		clk := a.overlayAction(id)
+		return clickable(gtx, clk, pointer.CursorPointer, func(gtx C) D {
+			if clickedState(clk) {
+				fn()
+			}
+			sz := image.Pt(gtx.Dp(unit.Dp(26)), gtx.Dp(unit.Dp(26)))
+			gtx.Constraints = layout.Exact(sz)
+			if clk.Hovered() {
+				fillRRect(gtx, image.Rect(0, 0, sz.X, sz.Y), a.ui.Surface2, float32(gtx.Dp(unit.Dp(7))))
+			}
+			col := a.ui.TextFaint
+			if clk.Hovered() {
+				col = a.ui.Text
+			}
+			d := gtx.Dp(unit.Dp(13))
+			off := op.Offset(image.Pt((sz.X-d)/2, (sz.Y-d)/2)).Push(gtx.Ops)
+			a.drawIcon(gtx, icon, image.Pt(d, d), col)
+			off.Pop()
+			return D{Size: sz}
+		})
+	}
+	toggle := func(gtx C, id, label string, on bool, fn func()) D {
+		clk := a.overlayAction(id)
+		return clickable(gtx, clk, pointer.CursorPointer, func(gtx C) D {
+			if clickedState(clk) {
+				fn()
+			}
+			sz := image.Pt(gtx.Dp(unit.Dp(30)), gtx.Dp(unit.Dp(24)))
+			gtx.Constraints = layout.Exact(sz)
+			bg := a.ui.Surface2
+			border := color.NRGBA{}
+			col := a.ui.TextDim
+			if on {
+				bg = a.ui.AccentSoft
+				border = a.ui.AccentLine
+				col = a.ui.Accent
+			} else if clk.Hovered() {
+				bg = a.ui.Surface3
+				col = a.ui.Text
+			}
+			radius := float32(gtx.Dp(unit.Dp(7)))
+			fillRRect(gtx, image.Rect(0, 0, sz.X, sz.Y), bg, radius)
+			if border.A != 0 {
+				strokeRRect(gtx, image.Rect(0, 0, sz.X, sz.Y), border, radius)
+			}
+			l := a.mono(label, unit.Sp(10.5), col)
+			l.Font.Weight = 500
+			return layout.Center.Layout(gtx, l.Layout)
+		})
+	}
 	content := func(gtx C) D {
 		gtx.Constraints.Min.X = w
-		return layout.Flex{Axis: layout.Vertical}.Layout(gtx,
+		children := []layout.FlexChild{
 			layout.Rigid(func(gtx C) D {
-				return layout.Inset{Left: unit.Dp(12), Right: unit.Dp(6), Top: unit.Dp(9), Bottom: unit.Dp(7)}.Layout(gtx, func(gtx C) D {
-					return layout.Flex{Axis: layout.Horizontal, Alignment: layout.Middle}.Layout(gtx,
+				return layout.Inset{Left: unit.Dp(12), Right: unit.Dp(8), Top: unit.Dp(10), Bottom: unit.Dp(8)}.Layout(gtx, func(gtx C) D {
+					row := []layout.FlexChild{
 						layout.Rigid(func(gtx C) D {
-							label := "查找"
-							if a.findGoto {
-								label = "转到行"
-							}
-							return a.txt(label, 11.5, a.ui.TextDim, 600).Layout(gtx)
+							d := gtx.Dp(unit.Dp(15))
+							gtx.Constraints = layout.Exact(image.Pt(d, d))
+							a.drawIcon(gtx, icoSearch, image.Pt(d, d), a.ui.Accent)
+							return D{Size: image.Pt(d, d)}
 						}),
-						layout.Rigid(func(gtx C) D { return D{Size: imagePt(gtx.Dp(unit.Dp(8)), 0)} }),
+						layout.Rigid(func(gtx C) D { return D{Size: image.Pt(gtx.Dp(9), 0)} }),
 						layout.Flexed(1, func(gtx C) D {
 							if a.findGoto {
-								return a.textField(gtx, &a.findInput, "行号", 30, 6)
+								return field(gtx, &a.findInput, "行号")
 							}
-							return a.textField(gtx, &a.findInput, "在文件中查找…", 30, 6)
+							return field(gtx, &a.findInput, "在文件中查找…")
 						}),
+					}
+					if !a.findGoto {
+						label := fmt.Sprintf("%d/%d", a.findCursor+1, len(a.findMatches))
+						if len(a.findMatches) == 0 {
+							label = "0/0"
+						}
+						row = append(row,
+							layout.Rigid(func(gtx C) D { return D{Size: image.Pt(gtx.Dp(8), 0)} }),
+							layout.Rigid(func(gtx C) D { return a.txt(label, textTiny, a.ui.TextFaint, 500).Layout(gtx) }),
+							layout.Rigid(func(gtx C) D { return D{Size: image.Pt(gtx.Dp(4), 0)} }),
+							layout.Rigid(func(gtx C) D {
+								return iconBtn(gtx, "find.prev", icoChevronUp, func() { a.findNext(-1) })
+							}),
+							layout.Rigid(func(gtx C) D {
+								return iconBtn(gtx, "find.next", icoChevronDown, func() { a.findNext(1) })
+							}),
+						)
+					}
+					row = append(row,
+						layout.Rigid(func(gtx C) D { return D{Size: image.Pt(gtx.Dp(4), 0)} }),
 						layout.Rigid(func(gtx C) D {
-							if a.findGoto {
-								return D{Size: imagePt(0, 0)}
-							}
-							label := fmt.Sprintf("%d/%d", a.findCursor+1, len(a.findMatches))
-							if len(a.findMatches) == 0 {
-								label = "0/0"
-							}
-							return a.txt(label, 10.5, a.ui.TextFaint, 400).Layout(gtx)
-						}),
-						layout.Rigid(func(gtx C) D { return D{Size: imagePt(gtx.Dp(unit.Dp(4)), 0)} }),
-						layout.Rigid(func(gtx C) D {
-							return a.iconButton(gtx, a.overlayAction("find.prev"), "↑", 12, a.ui.TextDim, func() { a.findNext(-1) })
-						}),
-						layout.Rigid(func(gtx C) D {
-							return a.iconButton(gtx, a.overlayAction("find.next"), "↓", 12, a.ui.TextDim, func() { a.findNext(1) })
-						}),
-						layout.Rigid(func(gtx C) D { return D{Size: imagePt(gtx.Dp(unit.Dp(2)), 0)} }),
-						layout.Rigid(func(gtx C) D {
-							return a.iconButton(gtx, a.overlayAction("find.close"), "×", 14, a.ui.TextFaint, a.closeFind)
+							return iconBtn(gtx, "find.close", icoX, a.closeFind)
 						}),
 					)
+					return layout.Flex{Axis: layout.Horizontal, Alignment: layout.Middle}.Layout(gtx, row...)
 				})
 			}),
-			layout.Rigid(func(gtx C) D { return a.hline(gtx, a.ui.LineSoft) }),
-			layout.Flexed(1, func(gtx C) D {
-				if a.findGoto {
-					return D{Size: imagePt(w, 0)}
-				}
-				return layout.Inset{Left: unit.Dp(12), Right: unit.Dp(8), Top: unit.Dp(4), Bottom: unit.Dp(4)}.Layout(gtx, func(gtx C) D {
-					return layout.Flex{Axis: layout.Horizontal, Alignment: layout.Middle}.Layout(gtx,
-						layout.Rigid(func(gtx C) D { return a.txt("替换", 10.5, a.ui.TextDim, 500).Layout(gtx) }),
-						layout.Rigid(func(gtx C) D { return D{Size: imagePt(gtx.Dp(unit.Dp(8)), 0)} }),
-						layout.Flexed(1, func(gtx C) D { return a.textField(gtx, &a.findReplaceIn, "替换为…", 28, 6) }),
-						layout.Rigid(func(gtx C) D {
-							return a.iconButton(gtx, a.overlayAction("find.replace"), "替换", 11, a.ui.TextDim, func() { a.replaceFind(false) })
-						}),
-						layout.Rigid(func(gtx C) D {
-							return a.iconButton(gtx, a.overlayAction("find.replaceAll"), "全部", 11, a.ui.TextDim, func() { a.replaceFind(true) })
-						}),
-					)
-				})
-			}),
-			layout.Rigid(func(gtx C) D {
-				if a.findGoto {
-					return D{Size: imagePt(w, 0)}
-				}
-				return layout.Inset{Left: unit.Dp(10), Right: unit.Dp(8), Top: unit.Dp(2), Bottom: unit.Dp(6)}.Layout(gtx, func(gtx C) D {
-					return layout.Flex{Axis: layout.Horizontal, Alignment: layout.Middle}.Layout(gtx,
-						layout.Rigid(func(gtx C) D {
-							return a.segment(gtx, a.overlayAction("find.case"), "Aa", a.findCase, func() {
-								a.findCase = !a.findCase
-								a.refreshFind()
-							})
-						}),
-						layout.Rigid(func(gtx C) D { return D{Size: imagePt(gtx.Dp(unit.Dp(6)), 0)} }),
-						layout.Rigid(func(gtx C) D {
-							return a.segment(gtx, a.overlayAction("find.word"), "ab|", a.findWhole, func() {
-								a.findWhole = !a.findWhole
-								a.refreshFind()
-							})
-						}),
-						layout.Rigid(func(gtx C) D { return D{Size: imagePt(gtx.Dp(unit.Dp(6)), 0)} }),
-						layout.Rigid(func(gtx C) D {
-							return a.segment(gtx, a.overlayAction("find.regex"), ".*", a.findRegex, func() {
-								a.findRegex = !a.findRegex
-								a.refreshFind()
-							})
-						}),
-						layout.Flexed(1, flexFill),
-						layout.Rigid(a.txt("Enter 下一个 · Esc 关闭", 10, a.ui.TextFaint, 400).Layout),
-					)
-				})
-			}),
-		)
+		}
+		if !a.findGoto {
+			children = append(children,
+				layout.Rigid(func(gtx C) D { return a.hline(gtx, a.ui.LineSoft) }),
+				layout.Rigid(func(gtx C) D {
+					return layout.Inset{Left: unit.Dp(12), Right: unit.Dp(8), Top: unit.Dp(7), Bottom: unit.Dp(5)}.Layout(gtx, func(gtx C) D {
+						return layout.Flex{Axis: layout.Horizontal, Alignment: layout.Middle}.Layout(gtx,
+							layout.Rigid(func(gtx C) D {
+								gtx.Constraints.Min.X = gtx.Dp(unit.Dp(34))
+								return a.txt("替换", textTiny, a.ui.TextDim, 500).Layout(gtx)
+							}),
+							layout.Flexed(1, func(gtx C) D { return field(gtx, &a.findReplaceIn, "替换为…") }),
+							layout.Rigid(func(gtx C) D { return D{Size: image.Pt(gtx.Dp(6), 0)} }),
+							layout.Rigid(func(gtx C) D {
+								return ghost(gtx, a.overlayAction("find.replace"), "替换", func() { a.replaceFind(false) })
+							}),
+							layout.Rigid(func(gtx C) D {
+								return ghost(gtx, a.overlayAction("find.replaceAll"), "全部替换", func() { a.replaceFind(true) })
+							}),
+						)
+					})
+				}),
+				layout.Flexed(1, func(gtx C) D {
+					return layout.Inset{Left: unit.Dp(12), Right: unit.Dp(12), Top: unit.Dp(2), Bottom: unit.Dp(6)}.Layout(gtx, func(gtx C) D {
+						return layout.Flex{Axis: layout.Horizontal, Alignment: layout.Middle}.Layout(gtx,
+							layout.Rigid(func(gtx C) D {
+								return toggle(gtx, "find.case", "Aa", a.findCase, func() {
+									a.findCase = !a.findCase
+									a.refreshFind()
+								})
+							}),
+							layout.Rigid(func(gtx C) D { return D{Size: image.Pt(gtx.Dp(6), 0)} }),
+							layout.Rigid(func(gtx C) D {
+								return toggle(gtx, "find.word", "ab", a.findWhole, func() {
+									a.findWhole = !a.findWhole
+									a.refreshFind()
+								})
+							}),
+							layout.Rigid(func(gtx C) D { return D{Size: image.Pt(gtx.Dp(6), 0)} }),
+							layout.Rigid(func(gtx C) D {
+								return toggle(gtx, "find.regex", ".*", a.findRegex, func() {
+									a.findRegex = !a.findRegex
+									a.refreshFind()
+								})
+							}),
+							layout.Flexed(1, flexFill),
+							layout.Rigid(a.keyHint(gtx, "Enter", "下一个")),
+							layout.Rigid(func(gtx C) D { return D{Size: image.Pt(gtx.Dp(10), 0)} }),
+							layout.Rigid(a.keyHint(gtx, "Esc", "关闭")),
+						)
+					})
+				}),
+			)
+		} else {
+			children = append(children, layout.Flexed(1, func(gtx C) D { return D{Size: imagePt(w, 0)} }))
+		}
+		return layout.Flex{Axis: layout.Vertical}.Layout(gtx, children...)
 	}
 	return a.cardAtPx(gtx, x, y, w, h, content)
 }

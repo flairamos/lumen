@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"io"
+	"os"
 	"os/exec"
 	"path/filepath"
 	"strings"
@@ -17,10 +18,16 @@ func searchGit(ctx context.Context, absRoot, gitPath, query string, opts Options
 	if err != nil {
 		return Result{}, false, err
 	}
-	cmd := exec.CommandContext(ctx, gitPath, "-C", absRoot,
+	cmd := gitHelperCommand(ctx, gitPath, absRoot,
 		"ls-files", "-z", "--cached", "--others", "--exclude-standard")
-	cmd.Stderr = io.Discard
-	out, err := cmd.Output()
+	var outBuf bytes.Buffer
+	cmd.Stdout = &outBuf
+	wait, startErr := startProcess(ctx, cmd)
+	if startErr == nil {
+		err = wait()
+	} else {
+		err = startErr
+	}
 	if err != nil {
 		if ctx.Err() != nil {
 			return Result{}, true, ctx.Err()
@@ -28,7 +35,7 @@ func searchGit(ctx context.Context, absRoot, gitPath, query string, opts Options
 		// Not a git work tree (or git refused for another reason): fall back.
 		return Result{}, false, nil
 	}
-	paths := parseGitLsFiles(out)
+	paths := parseGitLsFiles(outBuf.Bytes())
 
 	c := newCollector(opts)
 	if limit := opts.maxFiles(); len(paths) > limit {
@@ -44,6 +51,20 @@ func searchGit(ctx context.Context, absRoot, gitPath, query string, opts Options
 		}
 	}
 	return c.result(engineGit), true, nil
+}
+
+// gitHelperCommand builds one read-only git helper for root. It is the only
+// place this package launches git, so every caller gets the same isolation
+// flags and the hidden console: Lumen is a windowsgui process, and a plain
+// exec makes Windows create a command window that vanishes again the moment
+// the short-lived helper exits. stderr is dropped because callers only branch
+// on the error.
+func gitHelperCommand(ctx context.Context, gitPath, root string, args ...string) *exec.Cmd {
+	full := append([]string{"-C", root, "-c", "core.fsmonitor=false", "-c", "diff.external="}, args...)
+	cmd := hiddenCommandContext(ctx, gitPath, full...)
+	cmd.Env = append(os.Environ(), "GIT_TERMINAL_PROMPT=0", "GIT_OPTIONAL_LOCKS=0")
+	cmd.Stderr = io.Discard
+	return cmd
 }
 
 // parseGitLsFiles splits the NUL-separated output of `git ls-files -z` into

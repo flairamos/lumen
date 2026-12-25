@@ -330,6 +330,12 @@ func (a *App) openTestLocation(row goTestRow) {
 			}
 		}
 	}
+	// Test output is untrusted: a crafted "..\..\secret.go:1" line must not open
+	// a file outside the workspace.
+	if isNetworkPath(path) || !a.pathInsideRootResolved(path) {
+		a.status = "测试输出指向工作区外的文件，已忽略"
+		return
+	}
 	tab := a.openFile(path)
 	if tab == nil {
 		return

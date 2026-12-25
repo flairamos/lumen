@@ -1,10 +1,17 @@
 package app
 
 import (
+	"errors"
 	"fmt"
 	"strings"
 	"time"
 )
+
+// errGitForceNeeded marks a push that git rejected because the remote moved. It
+// is not shown as a failure: the action goroutine has already queued the
+// force-with-lease confirmation card, and gitFinish only needs to keep the
+// feedback truthful.
+var errGitForceNeeded = errors.New("force push confirmation required")
 
 // gitRepoRoot returns the enclosing repository root, or "" when the workspace
 // is not a Git repository.
@@ -26,6 +33,9 @@ func (a *App) gitNotify(msg string) {
 // gitBegin marks a Git action busy and returns false when one is already
 // running. Git operations are serialized to keep status/refresh ordering sane.
 func (a *App) gitBegin(label string) bool {
+	if !a.gitTrustGate() {
+		return false
+	}
 	a.gitMu.Lock()
 	if a.gitBusy {
 		// Buttons are disabled while busy, but a stale frame can still deliver
@@ -36,6 +46,7 @@ func (a *App) gitBegin(label string) bool {
 		return false
 	}
 	a.gitBusy = true
+	a.gitActionGen = a.gitGen
 	a.gitFeedback = label
 	a.gitMu.Unlock()
 	return true
@@ -45,6 +56,9 @@ func (a *App) gitBegin(label string) bool {
 // through gitFinish — including panics — so a bad child process can never leave
 // a.gitBusy set and every button dead.
 func (a *App) gitGo(success string, clearCommit bool, fn func() error) {
+	a.gitMu.Lock()
+	gen := a.gitActionGen
+	a.gitMu.Unlock()
 	go func() {
 		var err error
 		func() {
@@ -55,30 +69,47 @@ func (a *App) gitGo(success string, clearCommit bool, fn func() error) {
 			}()
 			err = fn()
 		}()
-		a.gitFinish(success, err, clearCommit)
+		a.gitFinish(gen, success, err, clearCommit)
 	}()
 }
 
-// gitFinish reports an action result. It is called from an action goroutine, so
-// the state update is posted to the UI thread; this is also the single place
-// that clears gitBusy.
-func (a *App) gitFinish(success string, err error, clearCommit bool) {
-	a.post(func() {
-		a.gitMu.Lock()
-		a.gitBusy = false
-		if err != nil {
-			if msg := shortGitError(err); msg != "" {
-				a.gitFeedback = "失败: " + msg
-			} else {
-				a.gitFeedback = "操作失败"
-			}
-		} else {
-			a.gitFeedback = success
-			if clearCommit {
-				a.gitClearPending = true
-			}
-		}
+// gitFinish reports an action result. It is called from an action goroutine.
+// The busy flag and the feedback text are mutex-protected, so they are updated
+// here instead of through post(): post drops updates when the UI queue is
+// saturated, and a dropped unlock would leave every Git button disabled
+// forever. Only the widget-side follow-up is posted.
+func (a *App) gitFinish(gen uint64, success string, err error, clearCommit bool) {
+	a.gitMu.Lock()
+	if gen != a.gitGen {
+		// A workspace switch cleared the busy flag for this action already;
+		// finishing an old action must not unlock a newer workspace's action.
 		a.gitMu.Unlock()
+		return
+	}
+	a.gitBusy = false
+	switch {
+	case errors.Is(err, errGitForceNeeded):
+		a.gitFeedback = "推送被拒绝：请确认是否强制推送"
+	case err != nil:
+		if msg := shortGitError(err); msg != "" {
+			a.gitFeedback = "失败: " + msg
+		} else {
+			a.gitFeedback = "操作失败"
+		}
+	default:
+		a.gitFeedback = success
+	}
+	a.gitMu.Unlock()
+	a.invalidateWindow()
+	a.post(func() {
+		if clearCommit && (err == nil || errors.Is(err, errGitForceNeeded)) {
+			a.gitClearPending = true
+		}
+		// A finished action changes the working tree, the index or the stash
+		// list. Refresh what is currently visible instead of waiting for the
+		// next status poll; an expanded inline preview must show the new rows.
+		a.reloadGitInlineIfOpen()
+		a.gitStashAt = time.Time{}
 		// Reflect the new working-tree state (or push counters) in the panel.
 		// Do not clear the feedback just reported: this refresh is the direct
 		// consequence of the action, not a stale status poll.
@@ -92,10 +123,7 @@ func (a *App) gitRun(label, success string, timeout time.Duration, args ...strin
 		a.gitNotify("当前工作区不是 Git 仓库")
 		return
 	}
-	if !a.gitBegin(label) {
-		return
-	}
-	a.gitGo(success, false, func() error {
+	a.gitAction(label, success, false, func() error {
 		_, err := runGitTimeout(repo, timeout, args...)
 		return err
 	})
@@ -128,36 +156,41 @@ func (a *App) gitStage(path, origPath string, stage bool) {
 	if stage {
 		label, success = "暂存…", "已暂存"
 	}
-	if !a.gitBegin(label) {
-		return
+	a.gitAction(label, success, false, func() error {
+		return gitStagePath(repo, path, origPath, stage)
+	})
+}
+
+// gitStagePath stages one path, or unstages it, without the serialization of
+// gitStage: the multi-selection actions loop over it inside a single action.
+// Unstaging a rename passes both the new and the original path so the rename
+// survives.
+func gitStagePath(repo, path, origPath string, stage bool) error {
+	if stage {
+		// Only the target path: after a rename the source no longer exists
+		// in the working tree, so `git add -- source` would fail.
+		_, err := runGitTimeout(repo, 12*time.Second, "--literal-pathspecs", "add", "--", path)
+		return err
 	}
-	a.gitGo(success, false, func() error {
-		if stage {
-			// Only the target path: after a rename the source no longer exists
-			// in the working tree, so `git add -- source` would fail.
-			_, err := runGitTimeout(repo, 12*time.Second, "--literal-pathspecs", "add", "--", path)
-			return err
-		}
-		paths := gitUnstagePaths(path, origPath)
-		args := append([]string{"--literal-pathspecs", "restore", "--staged", "--"}, paths...)
-		_, err := runGitTimeout(repo, 12*time.Second, args...)
-		if err == nil {
-			return nil
-		}
-		// Older git builds and repositories without HEAD cannot restore the
-		// index. With HEAD, `git reset -- <paths>` is the safe equivalent; it
-		// must be preferred over `git rm --cached`, which would stage a delete.
-		if gitHasHead(repo) {
-			args = append([]string{"--literal-pathspecs", "reset", "-q", "--"}, paths...)
-			_, err = runGitTimeout(repo, 12*time.Second, args...)
-			return err
-		}
-		// Unborn branch: the entries are new, so dropping them from the index is
-		// the unstage. -f is required when the worktree differs from the index.
-		args = append([]string{"--literal-pathspecs", "rm", "-r", "--cached", "-q", "-f", "--ignore-unmatch", "--"}, paths...)
+	paths := gitUnstagePaths(path, origPath)
+	args := append([]string{"--literal-pathspecs", "restore", "--staged", "--"}, paths...)
+	_, err := runGitTimeout(repo, 12*time.Second, args...)
+	if err == nil {
+		return nil
+	}
+	// Older git builds and repositories without HEAD cannot restore the
+	// index. With HEAD, `git reset -- <paths>` is the safe equivalent; it
+	// must be preferred over `git rm --cached`, which would stage a delete.
+	if gitHasHead(repo) {
+		args = append([]string{"--literal-pathspecs", "reset", "-q", "--"}, paths...)
 		_, err = runGitTimeout(repo, 12*time.Second, args...)
 		return err
-	})
+	}
+	// Unborn branch: the entries are new, so dropping them from the index is
+	// the unstage. -f is required when the worktree differs from the index.
+	args = append([]string{"--literal-pathspecs", "rm", "-r", "--cached", "-q", "-f", "--ignore-unmatch", "--"}, paths...)
+	_, err = runGitTimeout(repo, 12*time.Second, args...)
+	return err
 }
 
 func (a *App) gitStageAll(stage bool) {
@@ -170,10 +203,7 @@ func (a *App) gitStageAll(stage bool) {
 	if stage {
 		label, success = "暂存全部…", "已暂存全部更改"
 	}
-	if !a.gitBegin(label) {
-		return
-	}
-	a.gitGo(success, false, func() error {
+	a.gitAction(label, success, false, func() error {
 		if stage {
 			_, err := runGitTimeout(repo, 20*time.Second, "add", "-A")
 			return err
@@ -201,10 +231,12 @@ func gitHasHead(repo string) bool {
 }
 
 // gitCommit creates a commit with the current subject/body fields, optionally
-// pushing it to the upstream branch afterwards.
+// pushing it to the upstream branch afterwards. With amend checked the commit
+// replaces the previous one (S3).
 func (a *App) gitCommit(push bool) {
 	subject := strings.TrimSpace(a.gitSubject.Text())
 	body := strings.TrimSpace(a.gitBody.Text())
+	amend := a.gitAmend
 	if subject == "" {
 		a.gitNotify("请先填写提交主题")
 		return
@@ -230,14 +262,21 @@ func (a *App) gitCommit(push bool) {
 		return
 	}
 	label, success := "提交中…", "已提交"
+	if amend {
+		label, success = "修订提交中…", "已修订上次提交"
+	}
 	if push {
 		label, success = "提交并推送中…", "已提交并推送"
+		if amend {
+			label, success = "修订提交并推送中…", "已修订并推送"
+		}
 	}
-	if !a.gitBegin(label) {
-		return
-	}
-	a.gitGo(success, true, func() error {
-		args := []string{"commit", "-m", subject}
+	a.gitAction(label, success, true, func() error {
+		args := []string{"commit"}
+		if amend {
+			args = append(args, "--amend")
+		}
+		args = append(args, "-m", subject)
 		if body != "" {
 			args = append(args, "-m", body)
 		}
@@ -245,17 +284,90 @@ func (a *App) gitCommit(push bool) {
 			return err
 		}
 		if push {
-			return gitPushRepo(repo, branch)
+			if err := gitPushRepo(repo, branch); err != nil {
+				if gitPushNeedsForce(err) {
+					behind := gitRemoteAheadCount(repo)
+					a.post(func() { a.askGitForcePush(repo, branch, behind) })
+					return errGitForceNeeded
+				}
+				return err
+			}
 		}
 		return nil
 	})
+}
+
+// splitCommitMessage splits `git log -1 --format=%B` output into the subject
+// line and the remaining body, so the amend checkbox can prefill both fields.
+func splitCommitMessage(raw string) (subject, body string) {
+	text := strings.TrimSpace(strings.ReplaceAll(raw, "\r\n", "\n"))
+	if text == "" {
+		return "", ""
+	}
+	if i := strings.IndexByte(text, '\n'); i >= 0 {
+		return strings.TrimSpace(text[:i]), strings.TrimSpace(text[i+1:])
+	}
+	return text, ""
+}
+
+// toggleGitAmend flips the amend checkbox. Turning it on prefills the previous
+// commit message; the async result is ignored if the box was toggled off again
+// meanwhile.
+func (a *App) toggleGitAmend() {
+	a.gitAmend = !a.gitAmend
+	a.gitAmendSeq++
+	seq := a.gitAmendSeq
+	if !a.gitAmend {
+		return
+	}
+	repo := a.gitRepoRoot()
+	if repo == "" {
+		a.gitAmend = false
+		a.gitNotify("当前工作区不是 Git 仓库")
+		return
+	}
+	go func() {
+		out, err := runGitTimeout(repo, 8*time.Second, "log", "-1", "--format=%B")
+		a.post(func() {
+			if seq != a.gitAmendSeq || !a.gitAmend {
+				return
+			}
+			if err != nil {
+				a.gitNotify("读取上次提交信息失败: " + shortGitError(err))
+				return
+			}
+			subject, body := splitCommitMessage(out)
+			if subject == "" {
+				a.gitNotify("上次提交信息为空")
+				return
+			}
+			a.gitSubject.SetText(subject)
+			a.gitBody.SetText(body)
+			a.invalidateWindow()
+		})
+	}()
 }
 
 func (a *App) gitCheckout(name string) {
 	if name == "" {
 		return
 	}
+	if !gitBranchNameValid(a.gitRepoRoot(), name) {
+		a.gitNotify("分支名无效，已拒绝切换")
+		return
+	}
 	a.gitRun("切换分支…", "已切换到 "+name, 30*time.Second, "checkout", name)
+}
+
+// gitBranchNameValid rejects branch names git would read as command options.
+// check-ref-format is the authority; the leading-dash test keeps a hostile name
+// off the command line even when the query itself cannot run.
+func gitBranchNameValid(repo, name string) bool {
+	if repo == "" || name == "" || strings.HasPrefix(name, "-") {
+		return false
+	}
+	_, err := runGitTimeout(repo, 5*time.Second, "check-ref-format", "--branch", name)
+	return err == nil
 }
 
 func (a *App) gitFetch() {
@@ -263,7 +375,19 @@ func (a *App) gitFetch() {
 }
 
 func (a *App) gitPull() {
-	a.gitRun("拉取中…", "已拉取", 60*time.Second, "pull", "--ff-only")
+	a.gitPullWith("--ff-only")
+}
+
+// gitPullWith runs a pull with an explicit strategy flag. The header menu offers
+// ff-only / rebase / merge; the quick button stays ff-only so a pull can never
+// silently create a merge commit.
+func (a *App) gitPullWith(strategy string) {
+	args, ok := gitPullArgs(strategy)
+	if !ok {
+		a.gitNotify("不支持的拉取策略")
+		return
+	}
+	a.gitRun("拉取中…", "已拉取", 60*time.Second, args...)
 }
 
 func (a *App) gitPush() {
@@ -275,10 +399,107 @@ func (a *App) gitPush() {
 		a.gitNotify("当前工作区不是 Git 仓库")
 		return
 	}
-	if !a.gitBegin("推送中…") {
+	a.gitAction("推送中…", "已推送", false, func() error {
+		err := gitPushRepo(repo, branch)
+		if err == nil || !gitPushNeedsForce(err) {
+			return err
+		}
+		behind := gitRemoteAheadCount(repo)
+		a.post(func() { a.askGitForcePush(repo, branch, behind) })
+		return errGitForceNeeded
+	})
+}
+
+// gitPushNeedsForce reports a push rejected because the remote has commits the
+// local branch does not contain. Matching git's text is the only portable way:
+// the exit code is the same as for every other push failure.
+func gitPushNeedsForce(err error) bool {
+	if err == nil {
+		return false
+	}
+	s := strings.ToLower(err.Error())
+	for _, marker := range []string{
+		"non-fast-forward",
+		"fetch first",
+		"[rejected]",
+		"stale info",
+		"updates were rejected because",
+	} {
+		if strings.Contains(s, marker) {
+			return true
+		}
+	}
+	return false
+}
+
+// gitRemoteAheadCount counts upstream commits missing from HEAD: exactly the
+// commits a forced push would overwrite. It reads the last fetched state, so it
+// never touches the network from a menu callback.
+func gitRemoteAheadCount(repo string) int {
+	out, err := runGitTimeout(repo, 8*time.Second, "rev-list", "--count", "HEAD..@{u}")
+	if err != nil {
+		return 0
+	}
+	n := 0
+	for _, r := range strings.TrimSpace(out) {
+		if r < '0' || r > '9' {
+			break
+		}
+		n = n*10 + int(r-'0')
+	}
+	return n
+}
+
+// forcePushConfirmMessage describes the overwrite risk of --force-with-lease.
+func forcePushConfirmMessage(behind int) string {
+	if behind > 0 {
+		return fmt.Sprintf("远程分支有 %d 个提交不在本地。强制推送（--force-with-lease）会覆盖这些提交，可能丢失他人的工作。", behind)
+	}
+	return "使用 --force-with-lease 强制推送？只有远程分支仍是你上次看到的状态时才会覆盖；千万不要在多人分支上强推。"
+}
+
+// askGitForcePush shows the confirmation card for an overwrite push. The push
+// never runs without this confirmation, and plain --force is never used.
+func (a *App) askGitForcePush(repo, branch string, behind int) {
+	if a.gitRepoRoot() != repo {
 		return
 	}
-	a.gitGo("已推送", false, func() error { return gitPushRepo(repo, branch) })
+	a.openGitConfirm("强制推送？", forcePushConfirmMessage(behind), true, func() {
+		if a.gitRepoRoot() != repo {
+			a.gitNotify("工作区已切换，已取消强制推送")
+			return
+		}
+		a.gitAction("强制推送中…", "已强制推送", false, func() error {
+			return gitPushForceRepo(repo, branch)
+		})
+	})
+}
+
+// gitPushForce is the manual entry point in the header menu. It refuses when the
+// branch has no upstream because the overwrite target would be ambiguous.
+func (a *App) gitPushForce() {
+	a.gitMu.Lock()
+	repo := a.gitRoot
+	branch := a.gitBranch
+	a.gitMu.Unlock()
+	if repo == "" {
+		a.gitNotify("当前工作区不是 Git 仓库")
+		return
+	}
+	if !gitHasUpstream(repo) {
+		a.gitNotify("当前分支没有上游分支，请先推送一次建立跟踪")
+		return
+	}
+	go func() {
+		behind := gitRemoteAheadCount(repo)
+		a.post(func() {
+			// The workspace may have been switched while the count ran.
+			if a.gitRepoRoot() != repo {
+				return
+			}
+			a.askGitForcePush(repo, branch, behind)
+		})
+	}()
 }
 
 // gitHasUpstream reports whether the checked-out branch tracks a remote ref.
@@ -331,6 +552,22 @@ func gitPushRepo(repo, branch string) error {
 	}
 	remote := gitUpstreamRemote(repo, branch)
 	_, err := runGitTimeout(repo, 60*time.Second, "push", "-u", remote, branch)
+	return err
+}
+
+// gitPushForceRepo performs the overwrite push. --force-with-lease is the only
+// force flag used: it refuses to overwrite a remote that moved since the last
+// fetch, which a plain --force would happily destroy.
+func gitPushForceRepo(repo, branch string) error {
+	if gitHasUpstream(repo) {
+		_, err := runGitTimeout(repo, 60*time.Second, "push", "--force-with-lease")
+		return err
+	}
+	if branch == "" || branch == "HEAD" {
+		return fmt.Errorf("当前分支没有上游分支，无法强制推送")
+	}
+	remote := gitUpstreamRemote(repo, branch)
+	_, err := runGitTimeout(repo, 60*time.Second, "push", "--force-with-lease", "-u", remote, branch)
 	return err
 }
 

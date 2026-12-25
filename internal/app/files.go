@@ -20,6 +20,7 @@ import (
 	"github.com/oligo/gvcode"
 	gvcolor "github.com/oligo/gvcode/color"
 	"github.com/oligo/gvcode/textstyle/decoration"
+	"github.com/oligo/gvcode/textstyle/syntax"
 )
 
 // --- workspace tree -------------------------------------------------------
@@ -257,6 +258,7 @@ func (a *App) openFile(path string) *Tab {
 		if a.showFind {
 			a.refreshFind()
 		}
+		a.dismissCompactSidebar()
 		a.focusEditor()
 		return t
 	}
@@ -301,6 +303,7 @@ func (a *App) openFile(path string) *Tab {
 	if a.showFind {
 		a.refreshFind()
 	}
+	a.dismissCompactSidebar()
 	a.focusEditor()
 	return tab
 }
@@ -366,6 +369,7 @@ func (a *App) openLargeFileTab(path string, size int64) *Tab {
 	a.rememberRecent(path)
 	a.updateProblems()
 	a.applyDiagnostics(tab)
+	a.dismissCompactSidebar()
 	a.focusEditor()
 	return tab
 }
@@ -407,17 +411,10 @@ func (a *App) setEditorContent(tab *Tab, text string) {
 	tab.Dirty = false
 	tab.importTargets = nil
 	tab.importClickTags = nil
-	if tab.Preview {
-		// A truncated Go buffer would produce bogus parser diagnostics and run
-		// markers for code that is not actually in the editor.
-		tab.Scan = nil
-		tab.Markers = nil
-	} else if isGoSource(tab.Path) {
-		tab.Scan = goScanDiagnostics(text)
-	} else {
-		tab.Scan = nil
-	}
-	a.updateTabSyntax(tab)
+	// Pass the text we already hold: updateTabSyntaxText derives both the
+	// syntax tokens and the scanner diagnostics from one pass, and skipping
+	// Editor.Text() avoids a second full-buffer copy while opening a file.
+	a.updateTabSyntaxText(tab, text)
 	a.applyDiagnostics(tab)
 }
 
@@ -435,14 +432,23 @@ func (a *App) updateTabSyntaxText(tab *Tab, text string) {
 }
 
 func (a *App) updateTabSyntaxFast(tab *Tab, text string) {
+	var tokens []syntax.Token
 	if tab.Preview {
+		// A truncated Go buffer would produce bogus parser diagnostics and run
+		// markers for code that is not actually in the editor.
 		tab.Markers = nil
+		tab.Scan = nil
+		tokens = syntaxTokensFor(tab.Path, text)
 	} else if isGoSource(tab.Path) {
+		// One scanner pass yields both the highlighting tokens and the
+		// parse-error diagnostics for the Problems drawer.
+		tokens, tab.Scan = goAnalyzeSource(text)
 		tab.Markers = runMarkers(text)
 	} else {
 		tab.Markers = nil
+		tab.Scan = nil
+		tokens = syntaxTokensFor(tab.Path, text)
 	}
-	tokens := syntaxTokensFor(tab.Path, text)
 	tab.Editor.SetSyntaxTokens(tokens...)
 	tab.Editor.ClearDecorations("lumen.conflicts")
 	if ranges := conflictMarkerRanges(text); len(ranges) > 0 {
@@ -535,15 +541,14 @@ func (a *App) onEditorChange(tab *Tab) {
 		if newText, imported := a.autoImportMissing(tab, text); imported {
 			text = newText
 		}
-		tab.Scan = goScanDiagnostics(text)
-	} else {
-		tab.Scan = nil
 	}
 	a.updateTabSyntaxFast(tab, text)
 	a.scheduleImportDecorations(tab)
 	a.changeInLSPText(tab, text)
 	a.maybeSignatureHelp(tab, text)
-	a.updateProblemsFor(tab)
+	// Reuse the buffer snapshot for the active tab's diagnostics instead of
+	// copying Editor.Text() again inside problemsForTab.
+	a.updateProblemsForText(tab, text)
 	if a.showFind {
 		a.refreshFind()
 	}
@@ -561,10 +566,10 @@ func (a *App) updateProblems() {
 	a.applyDiagnostics(a.activeTab())
 }
 
-// updateProblemsFor refreshes one tab. A keystroke only changes the active
-// buffer; rebuilding every open tab (and every Text() copy) on each key was
-// wasted work on large workspaces.
-func (a *App) updateProblemsFor(tab *Tab) {
+// updateProblemsForText refreshes one tab with an already-captured buffer
+// snapshot. Passing the snapshot avoids an extra Editor.Text() copy when LSP
+// diagnostics exist for the tab.
+func (a *App) updateProblemsForText(tab *Tab, text string) {
 	if tab == nil {
 		return
 	}
@@ -574,7 +579,7 @@ func (a *App) updateProblemsFor(tab *Tab) {
 			out = append(out, p)
 		}
 	}
-	a.problems = append(out, a.problemsForTab(tab)...)
+	a.problems = append(out, a.problemsForTabText(tab, text)...)
 	a.problems = a.mergeQualityProblems(a.problems)
 	a.applyDiagnostics(a.activeTab())
 }
@@ -583,13 +588,19 @@ func (a *App) updateProblemsFor(tab *Tab) {
 // model. It builds the line index once per tab instead of rescanning the whole
 // file from the beginning for every diagnostic.
 func (a *App) problemsForTab(tab *Tab) []problem {
+	return a.problemsForTabText(tab, "")
+}
+
+func (a *App) problemsForTabText(tab *Tab, text string) []problem {
 	if tab == nil {
 		return nil
 	}
 	var out []problem
 	if a.lsp != nil {
 		if diags := a.lsp.Diagnostics(tab.Path); len(diags) > 0 {
-			text := tab.Editor.Text()
+			if text == "" && tab.Editor != nil {
+				text = tab.Editor.Text()
+			}
 			idx := newLSPLineIndex(text)
 			for _, d := range diags {
 				sev := "warning"
@@ -751,27 +762,50 @@ func (a *App) externalSaveConflict(tab *Tab) bool {
 	return true
 }
 
+// saveAll writes every dirty tab. A file whose content changed on disk is
+// never overwritten silently: the conflict card lists every conflicting file
+// and the user confirms once. A conflict that appears after that confirmation
+// is reported instead of being overwritten.
 func (a *App) saveAll() {
+	conflicts := a.conflictingDirtyTabs()
+	if len(conflicts) > 0 {
+		a.showSaveConflict = true
+		a.saveConflictTabs = conflicts
+		a.saveConflictTab = conflicts[0]
+		a.saveConflictAll = true
+		return
+	}
+	a.saveAllNow(nil)
+}
+
+// conflictingDirtyTabs lists every dirty tab whose file changed on disk since
+// it was loaded or saved.
+func (a *App) conflictingDirtyTabs() []*Tab {
+	var out []*Tab
 	for _, tab := range a.allTabs() {
 		if tab == nil || !tab.Dirty || tab.Path == "" || tab.Preview {
 			continue
 		}
 		if a.externalSaveConflict(tab) {
-			a.showSaveConflict = true
-			a.saveConflictTab = tab
-			a.saveConflictAll = true
-			return
+			out = append(out, tab)
 		}
 	}
-	a.saveAllNow()
+	return out
 }
 
-// saveAllNow is the force path used after the user accepts overwriting an
-// externally modified file.
-func (a *App) saveAllNow() {
+// saveAllNow writes the dirty tabs. approved holds the tabs the user already
+// confirmed overwriting; a tab that is not in that set is re-checked against
+// the disk first, so a conflict that appeared after the confirmation is
+// reported rather than silently overwritten.
+func (a *App) saveAllNow(approved map[*Tab]bool) {
 	saved := 0
+	var skipped []string
 	for _, tab := range a.allTabs() {
 		if tab == nil || !tab.Dirty || tab.Path == "" || tab.Preview {
+			continue
+		}
+		if !approved[tab] && a.externalSaveConflict(tab) {
+			skipped = append(skipped, tab.Name())
 			continue
 		}
 		text := tab.Editor.Text()
@@ -794,6 +828,12 @@ func (a *App) saveAllNow() {
 		saved++
 	}
 	a.updateProblems()
+	if len(skipped) > 0 {
+		a.status = fmt.Sprintf("已保存 %d 个文件，%d 个文件在外部被修改而未覆盖：%s", saved, len(skipped), strings.Join(skipped, "、"))
+		a.qualityOnSave()
+		a.gitRequestRefresh()
+		return
+	}
 	if saved == 0 {
 		if tab := a.activeTab(); tab != nil && tab.Preview {
 			a.status = "大文件预览为只读，不能保存"
@@ -818,6 +858,7 @@ func (a *App) saveActive() {
 	}
 	if a.externalSaveConflict(tab) {
 		a.showSaveConflict = true
+		a.saveConflictTabs = []*Tab{tab}
 		a.saveConflictTab = tab
 		a.saveConflictAll = false
 		return
@@ -870,11 +911,21 @@ func (a *App) confirmSaveConflict() {
 		return
 	}
 	tab, all := a.saveConflictTab, a.saveConflictAll
+	listed := a.saveConflictTabs
 	a.showSaveConflict = false
 	a.saveConflictTab = nil
+	a.saveConflictTabs = nil
 	a.saveConflictAll = false
 	if all {
-		a.saveAllNow()
+		// Only the files the card listed may be overwritten. Any other file
+		// that changed on disk in the meantime is re-checked and skipped.
+		approved := make(map[*Tab]bool, len(listed))
+		for _, t := range listed {
+			if t != nil {
+				approved[t] = true
+			}
+		}
+		a.saveAllNow(approved)
 		return
 	}
 	if tab == nil {
@@ -937,9 +988,9 @@ func (a *App) forceCloseTab(i int) {
 	}
 	closing := a.tabs[i]
 	closing.importsGen++
-	if a.tabMenuPath == closing.Path {
+	if a.tabMenuIdx == i {
 		a.tabMenu = false
-		a.tabMenuPath = ""
+		a.tabMenuIdx = -1
 	}
 	a.closeInLSP(closing)
 	if closing.Large != nil {
@@ -987,6 +1038,12 @@ func (a *App) rememberRecent(path string) {
 		}
 	}
 	a.settings.RecentFiles = next
+	if a.root == "" && a.setPath == "" && a.win == nil {
+		// No window and no workspace: a headless test or tool opening a
+		// throwaway file. Keep the in-memory list but do not rewrite the
+		// user-level settings file on %GOPATH% just because a temp file opened.
+		return
+	}
 	a.persistSettings()
 }
 
@@ -1071,6 +1128,10 @@ func (a *App) runPaletteSelection() {
 	if fn != nil {
 		fn()
 	}
+	// The palette input kept the focus when it closed: the editor drew no
+	// caret and received no key. Give it back unless the command opened
+	// something that wants the focus itself.
+	a.restoreFocusAfterOverlay()
 }
 
 // --- workspace search -----------------------------------------------------
@@ -1267,6 +1328,7 @@ func (a *App) handleSearchResult(res searchResult) {
 	}
 	a.searchEngine = res.engine
 	a.searchHits = res.hits
+	a.searchRowsRev++
 }
 
 func (a *App) openSearchHit(h searchHit) {
@@ -1417,11 +1479,39 @@ func canMarkUnusedImports(tab *Tab, text string) bool {
 	return tab.FoldFull == "" && isGoSource(tab.Path) && strings.Contains(text, "import")
 }
 
+// searchRowsKey fingerprints every input of searchResultRows, so the cache
+// invalidates on a new result set, a cleared query, or a group collapse toggle
+// without any caller having to remember to invalidate it manually.
+type searchRowsKey struct {
+	len     int
+	first   searchHit
+	last    searchHit
+	expLen  int
+	expRev  int
+	rowsRev int
+}
+
+func (a *App) searchRowsFingerprint() searchRowsKey {
+	key := searchRowsKey{
+		len: len(a.searchHits), expLen: len(a.searchExpanded),
+		expRev: a.searchExpandRev, rowsRev: a.searchRowsRev,
+	}
+	if key.len > 0 {
+		key.first = a.searchHits[0]
+		key.last = a.searchHits[key.len-1]
+	}
+	return key
+}
+
 // searchResultRows flattens hits into file groups. All groups start expanded;
 // a click on a header records an explicit collapse in searchExpanded.
 func (a *App) searchResultRows() []searchRow {
 	if len(a.searchHits) == 0 {
 		return nil
+	}
+	key := a.searchRowsFingerprint()
+	if a.searchRowsCache != nil && key == a.searchRowsKey {
+		return a.searchRowsCache
 	}
 	type group struct {
 		path string
@@ -1451,6 +1541,8 @@ func (a *App) searchResultRows() []searchRow {
 			}
 		}
 	}
+	a.searchRowsCache = rows
+	a.searchRowsKey = key
 	return rows
 }
 func (a *App) toggleSearchGroup(path string) {
@@ -1462,6 +1554,7 @@ func (a *App) toggleSearchGroup(path string) {
 		a.searchExpanded[path] = true
 	}
 	a.searchExpanded[path] = !a.searchExpanded[path]
+	a.searchExpandRev++
 }
 
 // searchFilter toggles one of the case/whole-word/regex switches and reruns the
@@ -1509,6 +1602,20 @@ func writeFileAtomic(path string, data []byte) error {
 		cleanup()
 		return err
 	}
+	// CreateTemp makes the sibling 0600; renaming it over an existing file
+	// would silently drop its executable bit and group/world permissions.
+	// Preserve the destination mode (0644 for a brand-new file).
+	mode := os.FileMode(0o644)
+	if fi, statErr := os.Stat(path); statErr == nil {
+		mode = fi.Mode().Perm()
+		if mode == 0 {
+			mode = 0o644
+		}
+	}
+	if err := tmp.Chmod(mode); err != nil {
+		cleanup()
+		return err
+	}
 	if err := tmp.Sync(); err != nil {
 		cleanup()
 		return err
@@ -1519,6 +1626,11 @@ func writeFileAtomic(path string, data []byte) error {
 	}
 	if err := os.Rename(name, path); err != nil {
 		_ = os.Remove(name)
+		// On Windows renaming over a read-only file fails with a generic
+		// "Access is denied"; say what actually blocked the save.
+		if fi, statErr := os.Stat(path); statErr == nil && fi.Mode().Perm()&0o200 == 0 {
+			return fmt.Errorf("%w（目标文件为只读，请先取消只读属性）", err)
+		}
 		return err
 	}
 	return nil
@@ -1545,12 +1657,7 @@ func (a *App) reloadActive() {
 	tab.Editor.SetText(text)
 	tab.loadedHash = fileContentHash([]byte(text))
 	tab.hashReady = true
-	if isGoSource(tab.Path) {
-		tab.Scan = goScanDiagnostics(text)
-	} else {
-		tab.Scan = nil
-	}
-	a.updateTabSyntax(tab)
+	a.updateTabSyntaxText(tab, text)
 	a.changeInLSPText(tab, text)
 	a.updateProblems()
 	if st, err := os.Stat(tab.Path); err == nil {
@@ -1588,12 +1695,7 @@ func (a *App) reloadTabIfChanged(tab *Tab) {
 	tab.Editor.SetText(text)
 	tab.loadedHash = fileContentHash([]byte(text))
 	tab.hashReady = true
-	if isGoSource(tab.Path) {
-		tab.Scan = goScanDiagnostics(text)
-	} else {
-		tab.Scan = nil
-	}
-	a.updateTabSyntax(tab)
+	a.updateTabSyntaxText(tab, text)
 	tab.loadedMtime = st.ModTime()
 	if off, _ := tab.Editor.ConvertPos(line, col); off >= 0 {
 		tab.Editor.SetCaret(off, off)

@@ -12,6 +12,7 @@ import (
 	"io"
 	"io/fs"
 	"net/http"
+	"net/url"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -485,10 +486,56 @@ func managedToolPath(t devTool) string {
 	return ""
 }
 
+// trustedDownloadURL reports whether a release asset may be fetched. GitHub
+// serves browser_download_url from github.com and redirects it to
+// *.githubusercontent.com; a tampered API response pointing anywhere else must
+// never become an executable in GOBIN.
+func trustedDownloadURL(raw string) bool {
+	u, err := url.Parse(raw)
+	if err != nil || !strings.EqualFold(u.Scheme, "https") {
+		return false
+	}
+	host := strings.ToLower(u.Hostname())
+	switch host {
+	case "github.com", "www.github.com", "githubusercontent.com":
+		return true
+	}
+	return strings.HasSuffix(host, ".githubusercontent.com")
+}
+
+// trustedReleaseAssetURL additionally pins the repository/release path for
+// browser_download_url values. A tampered API response must not be able to
+// point the download at an unrelated repository on the same host.
+func trustedReleaseAssetURL(raw string) bool {
+	if !trustedDownloadURL(raw) {
+		return false
+	}
+	u, err := url.Parse(raw)
+	if err != nil {
+		return false
+	}
+	host := strings.ToLower(u.Hostname())
+	if host != "github.com" && host != "www.github.com" {
+		return true
+	}
+	return strings.HasPrefix(strings.ToLower(u.Path), "/burntsushi/ripgrep/releases/download/")
+}
+
 // installRipgrepPortable downloads the official Windows release and extracts
 // rg.exe directly into GOBIN, avoiding winget/scoop install locations.
 func installRipgrepPortable(dir string) (string, error) {
-	client := &http.Client{Timeout: 60 * time.Second}
+	client := &http.Client{
+		Timeout: 60 * time.Second,
+		CheckRedirect: func(req *http.Request, via []*http.Request) error {
+			if len(via) >= 10 {
+				return fmt.Errorf("重定向次数过多")
+			}
+			if !trustedDownloadURL(req.URL.String()) {
+				return fmt.Errorf("拒绝重定向到不受信任的地址: %s", req.URL.Host)
+			}
+			return nil
+		},
+	}
 	req, err := http.NewRequest(http.MethodGet, "https://api.github.com/repos/BurntSushi/ripgrep/releases/latest", nil)
 	if err != nil {
 		return "", err
@@ -504,8 +551,9 @@ func installRipgrepPortable(dir string) (string, error) {
 	}
 	var release struct {
 		Assets []struct {
-			Name string `json:"name"`
-			URL  string `json:"browser_download_url"`
+			Name   string `json:"name"`
+			URL    string `json:"browser_download_url"`
+			Digest string `json:"digest"`
 		} `json:"assets"`
 	}
 	if err := json.NewDecoder(resp.Body).Decode(&release); err != nil {
@@ -520,11 +568,11 @@ func installRipgrepPortable(dir string) (string, error) {
 	}
 	preferred := arch + "-pc-windows-msvc.zip"
 	fallback := arch + "-pc-windows-gnu.zip"
-	assetURL, assetName := "", ""
+	assetURL, assetName, assetDigest := "", "", ""
 	for _, want := range []string{preferred, fallback} {
 		for _, asset := range release.Assets {
 			if strings.EqualFold(asset.Name, want) {
-				assetURL, assetName = asset.URL, asset.Name
+				assetURL, assetName, assetDigest = asset.URL, asset.Name, asset.Digest
 				break
 			}
 		}
@@ -534,6 +582,9 @@ func installRipgrepPortable(dir string) (string, error) {
 	}
 	if assetURL == "" {
 		return "", fmt.Errorf("最新版 ripgrep 没有 Windows %s 便携包", arch)
+	}
+	if !trustedReleaseAssetURL(assetURL) {
+		return "", fmt.Errorf("ripgrep 下载地址不是官方发布地址，已拒绝: %s", assetURL)
 	}
 	dl, err := client.Get(assetURL)
 	if err != nil {
@@ -554,6 +605,9 @@ func installRipgrepPortable(dir string) (string, error) {
 	}
 	if checksumAsset == "" {
 		return "", fmt.Errorf("ripgrep 官方校验文件缺失，拒绝安装未校验的压缩包")
+	}
+	if !trustedReleaseAssetURL(checksumAsset) {
+		return "", fmt.Errorf("ripgrep 校验文件地址不是官方发布地址，已拒绝: %s", checksumAsset)
 	}
 	checksumReq, err := http.NewRequest(http.MethodGet, checksumAsset, nil)
 	if err != nil {
@@ -581,8 +635,19 @@ func installRipgrepPortable(dir string) (string, error) {
 		return "", fmt.Errorf("读取 ripgrep 下载失败: %w", err)
 	}
 	gotSum := sha256.Sum256(data)
-	if !strings.EqualFold(hex.EncodeToString(gotSum[:]), wantSum[0]) {
-		return "", fmt.Errorf("ripgrep 压缩包校验失败（期望 %s，实际 %s）", wantSum[0], hex.EncodeToString(gotSum[:]))
+	gotHash := hex.EncodeToString(gotSum[:])
+	// GitHub's release API carries a digest for each asset. Checking both the
+	// metadata digest and the release checksum file protects against a tampered
+	// CDN response even when the two are fetched independently.
+	if assetDigest != "" {
+		parts := strings.SplitN(assetDigest, ":", 2)
+		if len(parts) != 2 || !strings.EqualFold(parts[0], "sha256") ||
+			!strings.EqualFold(gotHash, parts[1]) {
+			return "", fmt.Errorf("ripgrep 压缩包校验失败（GitHub digest 不匹配）")
+		}
+	}
+	if !strings.EqualFold(gotHash, wantSum[0]) {
+		return "", fmt.Errorf("ripgrep 压缩包校验失败（期望 %s，实际 %s）", wantSum[0], gotHash)
 	}
 	zr, err := zip.NewReader(bytes.NewReader(data), int64(len(data)))
 	if err != nil {

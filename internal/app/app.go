@@ -11,7 +11,6 @@ import (
 	"reflect"
 	"strings"
 	"sync"
-	"sync/atomic"
 	"time"
 
 	"gioui.org/app"
@@ -80,14 +79,111 @@ type Settings struct {
 func defaultSettings() Settings {
 	return Settings{
 		Theme: "dark", SidebarWidth: 260, PanelHeight: 280,
-		Language: "zh", Accent: "#f0b03c", FontSize: 13, TabSize: 4,
+		Language: "zh", Accent: defaultAccent, FontSize: 13, TabSize: 4,
 		LineNumbers: true, WordWrap: false, FormatOnSave: true,
 		QualityOnSave: false, CheckTools: false, AutoInstall: false,
 		TerminalShell: "",
 	}
 }
 
-func loadSettings(path string) (Settings, error) {
+// stripToolPaths clears the executables Lumen launches. These paths are
+// user-level only: a workspace settings.json ships with the repository, so
+// honouring its paths would run an attacker's binary as soon as a Go file is
+// opened.
+func (s Settings) stripToolPaths() Settings {
+	s.GoplsPath = ""
+	s.DlvPath = ""
+	s.StaticcheckPath = ""
+	s.RipgrepPath = ""
+	s.TerminalShell = ""
+	return s
+}
+
+// withUserToolPaths restores the executable paths from the user-level file
+// after an untrusted (workspace) load stripped them, so the user's own tool
+// paths keep working while a folder is open.
+func withUserToolPaths(s Settings) Settings {
+	u := loadUserSettings()
+	s.GoplsPath = u.GoplsPath
+	s.DlvPath = u.DlvPath
+	s.StaticcheckPath = u.StaticcheckPath
+	s.RipgrepPath = u.RipgrepPath
+	s.TerminalShell = u.TerminalShell
+	return s
+}
+
+// declaredToolPaths counts the executable paths a settings file asks for. The
+// workspace loader ignores them; the count drives the notice shown to the user.
+func declaredToolPaths(path string) int {
+	data, err := os.ReadFile(path)
+	if err != nil {
+		return 0
+	}
+	var raw struct {
+		GoplsPath       string `json:"goplsPath"`
+		DlvPath         string `json:"dlvPath"`
+		StaticcheckPath string `json:"staticcheckPath"`
+		RipgrepPath     string `json:"ripgrepPath"`
+		TerminalShell   string `json:"terminalShell"`
+	}
+	if json.Unmarshal(data, &raw) != nil {
+		return 0
+	}
+	n := 0
+	for _, v := range []string{raw.GoplsPath, raw.DlvPath, raw.StaticcheckPath, raw.RipgrepPath, raw.TerminalShell} {
+		if strings.TrimSpace(v) != "" {
+			n++
+		}
+	}
+	return n
+}
+
+// normalizeTerminalShell accepts only the shells Lumen knows how to launch: a
+// bare well-known name, or an absolute path to an existing executable picked by
+// the user. A settings file or an environment variable is not a code execution
+// vector: an arbitrary program here would be started on the first frame that
+// draws the terminal. A bare unknown name is refused rather than looked up, and
+// a relative path is refused because it would resolve against whatever
+// directory Lumen happened to be started from.
+func normalizeTerminalShell(shell string) string {
+	shell = strings.TrimSpace(shell)
+	if shell == "" {
+		return ""
+	}
+	base := strings.ToLower(strings.TrimSuffix(filepath.Base(shell), ".exe"))
+	if !strings.ContainsAny(shell, `\/`) {
+		switch base {
+		case "powershell", "pwsh", "cmd", "bash":
+			return shell
+		}
+		return ""
+	}
+	if !filepath.IsAbs(shell) {
+		return ""
+	}
+	if st, err := os.Stat(shell); err == nil && !st.IsDir() {
+		return shell
+	}
+	return ""
+}
+
+// invalidShellSetting returns a status-bar message for a configured shell that
+// normalizeTerminalShell refused, or "" when nothing invalid is configured. It
+// lets the UI explain the fallback instead of silently starting another shell
+// than the one that was asked for.
+func invalidShellSetting(setting string) string {
+	if env := strings.TrimSpace(os.Getenv("LUMEN_SHELL")); env != "" && normalizeTerminalShell(env) == "" {
+		return "LUMEN_SHELL 无效，已回退到自动检测：" + env
+	}
+	if setting = strings.TrimSpace(setting); setting != "" && normalizeTerminalShell(setting) == "" {
+		return "设置的终端 shell 无效，已回退到自动检测：" + setting
+	}
+	return ""
+}
+
+// loadSettings reads and normalises a settings file. trusted must be false for
+// a workspace file: its executable paths are dropped rather than applied.
+func loadSettings(path string, trusted bool) (Settings, error) {
 	s := defaultSettings()
 	data, err := os.ReadFile(path)
 	if err != nil {
@@ -109,8 +205,13 @@ func loadSettings(path string) (Settings, error) {
 	if s.PanelHeight < 140 || s.PanelHeight > 900 {
 		s.PanelHeight = 280
 	}
+	// Migrate the previous amber default to the Aurora jade default; explicit
+	// user-chosen accents are preserved.
+	if strings.EqualFold(strings.TrimSpace(s.Accent), legacyDefaultAccent) {
+		s.Accent = defaultAccent
+	}
 	if _, _, _, ok := parseAccent(s.Accent); !ok {
-		s.Accent = "#f0b03c"
+		s.Accent = defaultAccent
 	}
 	if s.FontSize < 9 || s.FontSize > 32 {
 		s.FontSize = 13
@@ -118,13 +219,7 @@ func loadSettings(path string) (Settings, error) {
 	if s.TabSize < 1 || s.TabSize > 8 {
 		s.TabSize = 4
 	}
-	s.TerminalShell = strings.TrimSpace(s.TerminalShell)
-	if strings.EqualFold(s.TerminalShell, "cmd.exe") || strings.EqualFold(s.TerminalShell, "cmd") {
-		// Older Lumen versions wrote cmd.exe as the default. Treat that value
-		// as "automatic" so existing users get Git Bash when it is installed;
-		// an explicit full path (selected in Settings) still forces a shell.
-		s.TerminalShell = ""
-	}
+	s.TerminalShell = normalizeTerminalShell(s.TerminalShell)
 	// Recent lists can be hand-edited; keep them bounded and duplicate-free so
 	// the workspace menu and palette stay sane.
 	seen := make(map[string]bool, len(s.RecentFiles))
@@ -141,6 +236,9 @@ func loadSettings(path string) (Settings, error) {
 		}
 	}
 	s.RecentFiles = recent
+	if !trusted {
+		s = s.stripToolPaths()
+	}
 	return s, nil
 }
 
@@ -198,13 +296,55 @@ func (a *App) persistSettings() {
 		a.status = "settings.json 解析失败，已保留原文件"
 		return
 	}
+	userPath := userSettingsPath()
 	path := a.setPath
+	if a.win == nil && path == "" {
+		// Headless tests and tools (no window, no workspace settings file)
+		// must never rewrite the real user-level settings just by exercising
+		// openFile / rememberRecent / settings actions.
+		return
+	}
+	if a.root != "" && path == "" {
+		// A workspace is open but has no settings file attached (synthetic
+		// roots in tests, or a workspace still loading). Never fall back to the
+		// user-level file here: recent files from throwaway workspaces would
+		// otherwise overwrite the user's real preferences.
+		return
+	}
 	if a.root == "" || path == "" {
-		path = userSettingsPath()
+		path = userPath
 	}
-	if err := saveSettings(path, a.settings); err != nil {
+	out := a.settings
+	if path != userPath {
+		// Keep executable paths out of the workspace file entirely; they live
+		// in the user-level file so opening a folder cannot change what runs.
+		out = out.stripToolPaths()
+	}
+	if err := saveSettings(path, out); err != nil {
 		a.status = "保存设置失败: " + err.Error()
+		return
 	}
+	if path != userPath {
+		if err := saveToolPaths(a.settings); err != nil {
+			a.status = "保存工具路径失败: " + err.Error()
+		}
+	}
+}
+
+// saveToolPaths writes only the executable-path fields into the user-level
+// settings file, leaving the rest of that file as it is.
+func saveToolPaths(s Settings) error {
+	path := userSettingsPath()
+	u, err := loadSettings(path, true)
+	if err != nil && !os.IsNotExist(err) {
+		return err
+	}
+	u.GoplsPath = s.GoplsPath
+	u.DlvPath = s.DlvPath
+	u.StaticcheckPath = s.StaticcheckPath
+	u.RipgrepPath = s.RipgrepPath
+	u.TerminalShell = s.TerminalShell
+	return saveSettings(path, u)
 }
 
 // Tab is one open file.
@@ -217,7 +357,7 @@ type Tab struct {
 	// Import affordances, refreshed with the syntax snapshot rather than
 	// re-parsing in every frame.
 	importTargets   []missingSelector
-	importClickTags map[int]*struct{}
+	importClickTags map[int]*eventTag
 
 	Path                  string
 	Editor                *gvcode.Editor
@@ -246,7 +386,7 @@ type Tab struct {
 	SymbolsLoading bool
 }
 
-func (t *Tab) Name() string { return filepath.Base(t.Path) }
+func (t *Tab) Name() string { return pathBase(t.Path) }
 
 // editorGroup is one split pane with its own tab strip and active tab. The
 // App.tabs/active fields are an alias of the active group so older code paths
@@ -310,23 +450,41 @@ type App struct {
 	tabDragLastX    int
 	tabDragSuppress bool
 	tabMenu         bool
-	tabMenuPath     string
+	tabMenuIdx      int
 	tabMenuX        int
 	tabMenuY        int
-	tabHits         map[string]image.Rectangle
-	tabBarTag       struct{}
+	tabHits         map[int]image.Rectangle
+	tabBarTag       eventTag
+
+	// Terminal "+" popover: a lightweight menu anchored under the button,
+	// dismissed by a backdrop click or Escape.
+	termShellMenu        bool
+	termShellMenuX       int
+	termShellMenuY       int
+	termShellMenuAt      time.Time
+	clkTermShellBackdrop widget.Clickable
+
+	// Panel context menus dismiss on an outside press. panelMenuDismissTag is
+	// the full-window pass-through area that observes the press; menuCardTag is
+	// registered by every context-menu card so a press on the card itself is
+	// not mistaken for an outside click. panelMenuSnap is the per-frame
+	// snapshot of which menus were already open before the frame laid out.
+	panelMenuDismissTag eventTag
+	menuCardTag         eventTag
+	panelMenuSnap       []panelMenuSnapshot
+	panelMenuCache      []panelMenuEntry
 
 	win *app.Window
 
 	// Workbench shell.
 	showSidebar       bool
 	sidebarTab        int // 0 explorer, 1 search, 2 source control, 3 debug
-	sidebarResizeTag  struct{}
+	sidebarResizeTag  eventTag
 	sidebarResizing   bool
 	sidebarResizeFrom int
 	sidebarResizeW    int
 	panelHeightDp     float32
-	panelResizeTag    struct{}
+	panelResizeTag    eventTag
 	panelResizing     bool
 	panelResizeFrom   int
 	panelResizeH      int
@@ -350,27 +508,45 @@ type App struct {
 	drawerTab            int // 0 problems, 1 git, 2 terminal, 3 debug, 4 tests
 
 	// tree
-	treeExpanded       map[string]bool
-	treeQuery          string
-	treeInput          widget.Editor
-	treeList           layout.List
-	sidebarGitList     layout.List
-	gitListTag         struct{}
-	gitMenu            bool
-	gitMenuChange      gitChange
-	gitMenuStaged      bool
-	gitMenuConflict    bool
-	gitMenuX           int
-	gitMenuY           int
-	gitSelectedPath    string
-	gitBranchListTag   struct{}
+	treeExpanded    map[string]bool
+	treeQuery       string
+	treeInput       widget.Editor
+	treeList        layout.List
+	sidebarGitList  layout.List
+	gitListTag      eventTag
+	gitMenu         bool
+	gitMenuChange   gitChange
+	gitMenuStaged   bool
+	gitMenuConflict bool
+	gitMenuX        int
+	gitMenuY        int
+	gitSelectedPath string
+	// Multi-selection of the change list (see git_multiselect.go). Like the
+	// menu state around them, these are owned by the UI goroutine.
+	gitSelRows         map[string]bool // selected rows, by gitRowKey
+	gitSelAnchor       int             // index of the last plain/Ctrl-clicked row
+	gitSelAnchorKey    string          // its key, or "" once that row is gone
+	gitListRows        []gitListRow    // the rows of the current frame, for ranges
+	gitHeaderTag       eventTag
+	gitHeaderMenu      bool
+	gitHeaderMenuX     int
+	gitHeaderMenuY     int
+	gitHunkMenu        bool
+	gitHunkMenuX       int
+	gitHunkMenuY       int
+	gitHunkPatch       string
+	gitHunkLabel       string
+	gitHunkStaged      bool
+	gitBranchListTag   eventTag
 	gitBranchMenu      bool
 	gitBranchMenuValue gitBranch
 	gitBranchMenuX     int
 	gitBranchMenuY     int
+	gitHeaderPx        int // measured branch-header height, reused next frame
+	gitBranchHeaderPx  int // measured sidebar "分支" header height, reused next frame
 	gitBranchSelected  string
 	treeRows           []treeRow
-	treeListTag        struct{}
+	treeListTag        eventTag
 	treeSelected       string
 	treeRebuildPending bool
 	treeMenu           bool
@@ -418,9 +594,16 @@ type App struct {
 	searchWhole        bool
 	searchRegex        bool
 	searchExpanded     map[string]bool
+	searchExpandRev    int
 	searchReplaceOpen  bool
 	searchReplaceInput widget.Editor
 	searchReplacing    bool
+	// searchRowsCache memoizes the flattened result rows between frames. The
+	// search sidebar rebuilds its group map on every paint otherwise, which
+	// allocated on each frame while results were visible.
+	searchRowsCache []searchRow
+	searchRowsKey   searchRowsKey
+	searchRowsRev   int
 
 	// structured go test runner (JSON output)
 	testRows    []goTestRow
@@ -434,8 +617,9 @@ type App struct {
 
 	// problems drawer list (separate from the tree so their scroll offsets do
 	// not fight each other)
-	problemList layout.List
-	recentsList layout.List
+	problemList   layout.List
+	recentsList   layout.List
+	welcomeScroll layout.List
 	// Welcome page cache: existence checks are throttled instead of running
 	// os.Stat for every row on every frame.
 	welcomeFiles      []string
@@ -455,21 +639,22 @@ type App struct {
 	findReplaceIn widget.Editor
 
 	// generic LSP result picker (references, symbols, code actions)
-	showPicker    bool
-	pickerTitle   string
-	pickerItems   []pickerItem
-	pickerSel     int
-	pickerList    layout.List
-	pickerInput   widget.Editor
-	pickerLive    bool
-	pickerQuery   string
-	pickerSeq     int
-	pickerLoading bool
-	pickerErr     string
-	showRename    bool
-	renameInput   widget.Editor
-	renameLine    int
-	renameCol     int
+	showPicker     bool
+	pickerTitle    string
+	pickerItems    []pickerItem
+	pickerSel      int
+	pickerList     layout.List
+	pickerInput    widget.Editor
+	pickerLive     bool
+	pickerQuery    string
+	pickerSeq      int
+	pickerLoading  bool
+	pickerErr      string
+	showRename     bool
+	renameInput    widget.Editor
+	renameLine     int
+	renameCol      int
+	renameBaseline editBaseline
 
 	// diagnostics refresh from the gopls read loop
 	diagCh chan struct{}
@@ -479,9 +664,6 @@ type App struct {
 	// App state must only be touched on the UI goroutine, so workers post a
 	// closure here instead of mutating state themselves.
 	uiTasks chan func()
-	// postDropped counts UI updates that could not be queued even after the
-	// bounded wait; it is a diagnostic counter, not normal flow.
-	postDropped atomic.Int64
 
 	// unsaved tab close confirmation
 	showCloseConfirm    bool
@@ -489,9 +671,11 @@ type App struct {
 	showAppCloseConfirm bool
 	showSaveConflict    bool
 	saveConflictTab     *Tab
+	saveConflictTabs    []*Tab
 	saveConflictAll     bool
 	showGitPrompt       bool
 	gitPromptTitle      string
+	gitPromptHint       string
 	gitPromptInput      widget.Editor
 	gitPromptAction     func(string)
 	showGitConfirm      bool
@@ -508,11 +692,15 @@ type App struct {
 	diffList  layout.List
 
 	// Git merge editor overlay.
-	mergeOpen      bool
-	mergeBusy      bool
+	mergeOpen bool
+	mergeBusy bool
+	// mergeSeq guards the async read in openMergeEditor against a second open
+	// or a close that happened while git show was still running.
+	mergeSeq       uint64
 	mergePath      string
 	mergeTitle     string
 	mergeSource    string
+	mergeBaseHash  [32]byte
 	mergeCRLF      bool
 	mergeBaseAvail bool
 	mergeStatus    string
@@ -533,9 +721,13 @@ type App struct {
 	toastAt           time.Time
 	tipText           string
 	tipTab            int
-	toolInstallCh     chan toolInstallResult
-	toolInstallLog    string
-	toolQueue         []devTool
+	// layoutCompact mirrors the last workbench frame's width class so actions
+	// outside layout (opening a file, revealing a path) know whether the
+	// sidebar is an overlay drawer that should close after a selection.
+	layoutCompact  bool
+	toolInstallCh  chan toolInstallResult
+	toolInstallLog string
+	toolQueue      []devTool
 
 	toolVersionCh       chan toolVersionResult
 	toolVersionChecking bool
@@ -550,6 +742,16 @@ type App struct {
 	keyCaptureID  string
 	clearFocus    bool
 	clipboardText string
+
+	// overlayCache holds the built overlay table and the cached shortcut
+	// groups. Both are rebuilt only when their inputs change.
+	overlayCache []overlayEntry
+	keyHelpCache []keyHelpGroup
+
+	// keyConflicts lists the user bindings that were refused because another
+	// command already owns the chord.
+	keyConflicts     []keyConflict
+	keyConflictCount int
 
 	// focus management
 	focusTag event.Tag
@@ -581,6 +783,8 @@ type App struct {
 	tabClose      map[string]*widget.Clickable
 	tabList       layout.List
 	treeClicks    map[string]*widget.Clickable
+	treeClickSeen map[string]struct{}
+	tabDragSeen   map[string]struct{}
 	palClicks     []widget.Clickable
 	overlayActs   map[string]*widget.Clickable
 	folderCh      chan string
@@ -637,7 +841,12 @@ type App struct {
 	terminals    []*terminalPane
 	terminalIdx  int
 
-	gitMu             sync.Mutex
+	gitMu sync.Mutex
+	// gitGen increments whenever the workspace's git snapshot is cleared, and
+	// gitActionGen records the generation the running action belongs to. Stale
+	// background results must not touch the new workspace's loading/busy flags.
+	gitGen            uint64
+	gitActionGen      uint64
 	gitRepo           bool
 	gitRoot           string
 	gitBranch         string
@@ -645,6 +854,7 @@ type App struct {
 	gitLocal          []gitBranch
 	gitRemote         []gitBranch
 	gitErr            string
+	gitSequencer      string
 	gitLoading        bool
 	gitLoaded         bool
 	gitAhead          int
@@ -658,16 +868,50 @@ type App struct {
 	gitList           layout.List
 	gitBranchList     layout.List
 	gitRefreshPending bool
+	// gitView selects the source-control sub-page: gitViewChanges,
+	// gitViewHistory or gitViewStash. It replaces the old history-mode bool so
+	// the panel switch can offer all three pages from one segmented control.
+	gitView int
+
+	// Inline diff preview expanded inside the change list (S1). The raw diff is
+	// kept so a hunk can be turned into an exact patch without re-running git.
+	gitInlinePath    string
+	gitInlineOrig    string
+	gitInlineStaged  bool
+	gitInlineRaw     string
+	gitInlineHunks   []diffPatchHunk
+	gitInlineStyled  []styledDiffLine
+	gitInlineLoading bool
+	gitInlineSeq     int
+	gitInlineList    layout.List
+
+	// Amend state (S3). gitAmendSeq invalidates a late `git log -1` result if
+	// the checkbox was toggled off while it ran.
+	gitAmend    bool
+	gitAmendSeq int
+
+	// Stash panel state (S4).
+	gitStash        []gitStashEntry
+	gitStashErr     string
+	gitStashLoading bool
+	gitStashAt      time.Time
+	gitStashSeq     int
+	gitStashList    layout.List
+	gitStashListTag eventTag
+	gitStashMenu    bool
+	gitStashMenuX   int
+	gitStashMenuY   int
+	gitStashMenuVal gitStashEntry
 
 	// GitLens-style history and blame state.
 	gitHistory        []gitCommit
-	gitHistoryMode    bool
 	gitHistoryPath    string
 	gitHistoryErr     string
 	gitHistoryLoading bool
 	gitHistorySeq     int
 	gitHistoryAt      time.Time
 	gitHistoryList    layout.List
+	gitStashSel       string
 	gitBlame          gitBlameInfo
 	gitBlamePath      string
 	gitBlameLine      int
@@ -675,6 +919,42 @@ type App struct {
 	gitBlameSeq       int
 	gitBlameAt        time.Time
 	gitBlameRetryAt   time.Time
+
+	// History filters and paging (S5). The three editors hold the draft; the
+	// Ref/Author/Grep strings are the applied filter the visible rows used.
+	gitHistoryRef      string
+	gitHistoryAuthor   string
+	gitHistoryGrep     string
+	gitHistoryRefIn    widget.Editor
+	gitHistoryAuthorIn widget.Editor
+	gitHistoryGrepIn   widget.Editor
+	gitHistoryDraft    gitHistoryFilter
+	gitHistoryDirty    bool
+	gitHistoryFilterAt time.Time
+	gitHistoryMore     bool
+	gitHistoryPending  bool
+	gitHistoryGraph    gitGraph
+	gitHistorySel      string
+	gitHistoryListTag  eventTag
+	gitHistoryMenu     bool
+	gitHistoryMenuX    int
+	gitHistoryMenuY    int
+	gitHistoryMenuVal  gitCommit
+	// Commit whose patch the history panel shows in its detail pane, and the
+	// request counter that drops a late answer for an earlier selection.
+	gitCommitDetail    gitCommitDetail
+	gitCommitDetailSeq int
+	gitDetailList      layout.List
+
+	// Whole-file blame overlay (S6).
+	showBlame      bool
+	blameTitle     string
+	blameRows      []gitBlameLine
+	blameErr       string
+	blameLoading   bool
+	blameTruncated bool
+	blameSeq       int
+	blameList      layout.List
 
 	// debug panel lists (kept separate so the call stack and the variables pane
 	// scroll independently instead of sharing one offset)
@@ -698,27 +978,25 @@ type problem struct {
 	Message   string
 }
 
+// initListAxes turns every scrolling list vertical. layout.List defaults to a
+// horizontal axis, so a zero-value App (headless tests) must call this too or
+// its rows are laid out sideways and never sit where a test clicks.
+func (a *App) initListAxes() {
+	for _, l := range []*layout.List{
+		&a.treeList, &a.palList, &a.pickerList, &a.diffList, &a.searchList,
+		&a.testList, &a.settingsList, &a.keysList, &a.gitList, &a.gitBranchList,
+		&a.gitInlineList, &a.gitStashList, &a.sidebarGitList, &a.gitHistoryList,
+		&a.gitDetailList, &a.blameList, &a.problemList, &a.recentsList, &a.welcomeScroll,
+		&a.debugFrameList, &a.debugVarList,
+	} {
+		l.Axis = layout.Vertical
+	}
+}
+
 // NewApp initializes the workspace, settings and UI tokens.
 func NewApp(opts Options) *App {
 	a := &App{opts: opts, tabClicks: map[string]*widget.Clickable{}, tabClose: map[string]*widget.Clickable{}, treeClicks: map[string]*widget.Clickable{}, overlayActs: map[string]*widget.Clickable{}, treeExpanded: map[string]bool{}}
-	// layout.List defaults to a horizontal axis; every list in lumen scrolls
-	// vertically.
-	a.treeList.Axis = layout.Vertical
-	a.palList.Axis = layout.Vertical
-	a.pickerList.Axis = layout.Vertical
-	a.diffList.Axis = layout.Vertical
-	a.searchList.Axis = layout.Vertical
-	a.testList.Axis = layout.Vertical
-	a.settingsList.Axis = layout.Vertical
-	a.keysList.Axis = layout.Vertical
-	a.gitList.Axis = layout.Vertical
-	a.gitBranchList.Axis = layout.Vertical
-	a.sidebarGitList.Axis = layout.Vertical
-	a.gitHistoryList.Axis = layout.Vertical
-	a.problemList.Axis = layout.Vertical
-	a.recentsList.Axis = layout.Vertical
-	a.debugFrameList.Axis = layout.Vertical
-	a.debugVarList.Axis = layout.Vertical
+	a.initListAxes()
 	a.folderCh = make(chan string, 1)
 	a.fileCh = make(chan string, 1)
 	a.diagCh = make(chan struct{}, 1)
@@ -744,6 +1022,7 @@ func NewApp(opts Options) *App {
 		root = filepath.Dir(p)
 	}
 	a.state = loadWorkspaceState()
+	setTrustedGitRepos(a.state.TrustedRepos)
 	a.recents = a.state.Recent
 	a.savedWindow = a.state.Window
 	if root == "" && opts.Open == "" && !opts.Fresh && a.state.Session != nil && a.state.Session.Root != "" {
@@ -756,15 +1035,15 @@ func NewApp(opts Options) *App {
 		root = filepath.Clean(root)
 		a.root = root
 		a.setPath = filepath.Join(root, "settings.json")
-		st, err := loadSettings(a.setPath)
+		st, err := loadSettings(a.setPath, false)
 		if err != nil && !os.IsNotExist(err) {
 			a.status = err.Error()
 			a.settingsBroken = true
 		}
 		if os.IsNotExist(err) {
-			_ = saveSettings(a.setPath, st)
+			_ = saveSettings(a.setPath, st.stripToolPaths())
 		}
-		a.settings = st
+		a.settings = withUserToolPaths(st)
 		a.rememberWorkspace(root)
 	} else {
 		a.settings = loadUserSettings()
@@ -794,6 +1073,9 @@ func NewApp(opts Options) *App {
 	a.treePromptInput.SingleLine = true
 	a.gitSubject.SingleLine = true
 	a.gitBody.SingleLine = false
+	a.gitHistoryRefIn.SingleLine = true
+	a.gitHistoryAuthorIn.SingleLine = true
+	a.gitHistoryGrepIn.SingleLine = true
 	if a.root == "" {
 		// The welcome screen explains how to start; a "choose a folder" status
 		// implied an open dialog that is not there.
@@ -975,10 +1257,15 @@ func NewApp(opts Options) *App {
 			}
 		}
 	}
-	if opts.Exec != "" && a.terminalPane != nil {
+	if opts.Exec != "" {
 		a.showDrawer = true
 		a.drawerTab = 2
-		a.terminalPane.RunShell(opts.Exec)
+		// Use a runnable task pane rather than the main interactive shell: a
+		// busy shell must not swallow the --exec command, and a task pane keeps
+		// its output on screen after the command exits.
+		if p := a.runnableTerminal(); p != nil {
+			p.RunShell(opts.Exec)
+		}
 	}
 	return a
 }
@@ -991,20 +1278,19 @@ func (a *App) post(fn func()) {
 	}
 	select {
 	case a.uiTasks <- fn:
+		a.invalidateWindow()
+		return
 	default:
-		// The frame loop drains this channel on every event. A full queue means
-		// many workers finished at once; wait a bounded moment for the next
-		// frame instead of spawning an unbounded goroutine per update. Updates
-		// that still cannot be queued are counted and reported, not leaked.
-		timer := time.NewTimer(50 * time.Millisecond)
-		select {
-		case a.uiTasks <- fn:
-		case <-timer.C:
-			a.postDropped.Add(1)
-		}
-		timer.Stop()
 	}
+	// A full queue must never drop a closure: many of them release state
+	// (completion in-flight, file-picker busy, replace-in-progress) and a
+	// dropped cleanup would disable that feature until restart. Hand the task
+	// to a goroutine that waits for the frame loop to make room.
 	a.invalidateWindow()
+	go func() {
+		a.uiTasks <- fn
+		a.invalidateWindow()
+	}()
 }
 
 // invalidateWindow wakes the frame loop. Safe to call from any goroutine.
@@ -1039,7 +1325,11 @@ func (a *App) run(w *app.Window) error {
 	time.AfterFunc(1200*time.Millisecond, w.Invalidate)
 	var ops op.Ops
 	for {
-		switch e := w.Event().(type) {
+		ev := w.Event()
+		if a.handlePlatformEvent(ev) {
+			continue
+		}
+		switch e := ev.(type) {
 		case app.DestroyEvent:
 			// A forced exit (Alt+F4, Task Manager, panic) never reaches the
 			// custom close dialog; persist dirty buffers so they can be
@@ -1058,12 +1348,6 @@ func (a *App) run(w *app.Window) error {
 				_ = a.lsp.Stop()
 			}
 			return e.Err
-		case app.Win32ViewEvent:
-			if e.Valid() {
-				a.hwnd = e.HWND
-				go a.fitNativeWindow(e.HWND)
-				go installWindowIcon(e.HWND)
-			}
 		case app.FrameEvent:
 			select {
 			case path := <-a.folderCh:
@@ -1081,6 +1365,14 @@ func (a *App) run(w *app.Window) error {
 			default:
 			}
 			gtx := app.NewContext(&ops, e)
+			// Compact windows open with the sidebar collapsed; the explorer is
+			// one click away as an overlay drawer and the editor keeps the full
+			// width on first paint. A CLI -panel request still wins.
+			if a.frames == 0 && a.opts.Panel == "" && e.Size.X > 0 && e.Metric.PxPerDp > 0 {
+				if float32(e.Size.X)/e.Metric.PxPerDp < breakpointCompactDp {
+					a.showSidebar = false
+				}
+			}
 			// Callbacks queued by background work (LSP requests, git, quality,
 			// search) always run here, on the UI goroutine, before layout.
 			for n := 0; n < 64; n++ {
@@ -1092,9 +1384,6 @@ func (a *App) run(w *app.Window) error {
 				default:
 					n = 64
 				}
-			}
-			if dropped := a.postDropped.Swap(0); dropped > 0 {
-				a.status = fmt.Sprintf("界面更新队列繁忙，已丢弃 %d 个过期更新", dropped)
 			}
 			select {
 			case <-a.qualityReqCh:
@@ -1238,7 +1527,10 @@ func (a *App) fitNativeWindow(hwnd uintptr) {
 		if isZoomed(hwnd) {
 			return
 		}
-		if saved != nil && saved.Maximized {
+		// Screenshot/automation runs honour the explicit -width/-height flags
+		// instead of restoring the last interactive window geometry.
+		useSaved := saved != nil && a.screenshotPath == ""
+		if useSaved && saved.Maximized {
 			maximizeWindow(hwnd)
 			return
 		}
@@ -1251,7 +1543,7 @@ func (a *App) fitNativeWindow(hwnd uintptr) {
 			scale = 1
 		}
 		dw, dh := a.opts.Width, a.opts.Height
-		if saved != nil {
+		if useSaved {
 			if saved.Width >= 360 && saved.Width <= 8000 {
 				dw = saved.Width
 			}
@@ -1337,7 +1629,9 @@ func (a *App) pollExternalChanges() {
 				a.settingsMtime = st.ModTime()
 			} else if st.ModTime().After(a.settingsMtime) {
 				a.settingsMtime = st.ModTime()
-				if st2, err := loadSettings(a.setPath); err == nil {
+				if st2, err := loadSettings(a.setPath, false); err == nil {
+					a.settingsBroken = false
+					st2 = withUserToolPaths(st2)
 					// Ignore the echo of our own writes: only re-apply when the
 					// file really differs from the in-memory settings.
 					if reflect.DeepEqual(st2, a.settings) {
@@ -1356,6 +1650,12 @@ func (a *App) pollExternalChanges() {
 						a.status = "settings.json 已重新加载"
 						a.refreshToolChecks()
 					}
+				} else {
+					// A hand-edited file that no longer parses must be preserved,
+					// exactly like the startup path: the next preference change
+					// must not overwrite it with the stale in-memory settings.
+					a.settingsBroken = true
+					a.status = "settings.json 解析失败，已保留原文件"
 				}
 			}
 		}
@@ -1562,7 +1862,7 @@ func (a *App) handleShortcuts(gtx C) {
 	// query the user is typing; only Escape is routed to the overlay stack.
 	// The overlay itself and its focused input still receive the remaining
 	// events from handleOverlayKeys and the text widgets.
-	if a.hasModalOverlay() || a.showImportPopup || a.showLogoMenu || a.treeMenu || a.gitMenu || a.gitBranchMenu || a.tabMenu {
+	if a.hasModalOverlay() || a.showImportPopup || a.showLogoMenu {
 		for {
 			ev, ok := gtx.Event(key.Filter{Name: key.NameEscape})
 			if !ok {
@@ -1573,7 +1873,27 @@ func (a *App) handleShortcuts(gtx C) {
 			}
 		}
 	}
+	// A panel context menu is not modal: the workspace behind it stays usable,
+	// so the global shortcuts keep working while it is open. Only Escape is
+	// routed to the menu.
+	if a.panelMenuOpen() {
+		for {
+			ev, ok := gtx.Event(key.Filter{Name: key.NameEscape})
+			if !ok {
+				break
+			}
+			if ke, ok := ev.(key.Event); ok && ke.State == key.Press {
+				a.closePanelMenu()
+			}
+		}
+	}
 	filters := a.keymap.filters
+	// The function keys belong to the shell: while a terminal pane owns the
+	// keyboard, F1-F12 must reach the child instead of starting a debug
+	// session or opening the palette.
+	if a.terminalFocused(gtx) {
+		filters = a.keymap.filtersNoF
+	}
 	// Escape belongs to the completion popup and the editor when no overlay is
 	// visible; claiming it unconditionally made Esc in the popup do nothing.
 	if a.anyOverlay() || a.showLogoMenu {
@@ -1627,20 +1947,10 @@ func (a *App) closeTopOverlay() {
 		a.closeImportPopup()
 		return
 	}
-	if a.tabMenu {
-		a.tabMenu = false
-		return
-	}
-	if a.gitMenu {
-		a.gitMenu = false
-		return
-	}
-	if a.gitBranchMenu {
-		a.gitBranchMenu = false
-		return
-	}
-	if a.treeMenu {
-		a.treeMenu = false
+	// The panel context menus are listed in one place, so a new menu cannot be
+	// forgotten here.
+	a.closePanelMenu()
+	if a.panelMenuOpen() {
 		return
 	}
 	if a.showLogoMenu {
@@ -1658,6 +1968,18 @@ func (a *App) closeTopOverlay() {
 		return
 	}
 }
+
+// terminalFocused reports whether a terminal pane owns the keyboard. The
+// function keys are the shell's business, so the global shortcuts step aside
+// while that is the case.
+func (a *App) terminalFocused(gtx C) bool {
+	p := a.terminalPane
+	if p == nil {
+		return false
+	}
+	return gtx.Focused(&p.vtKeyTag)
+}
+
 func (a *App) focusEditor() {
 	tab := a.activeTab()
 	if tab == nil {
@@ -1693,16 +2015,26 @@ func (a *App) layout(gtx C) D {
 		gtx.Execute(clipboard.WriteCmd{Type: "application/text", Data: io.NopCloser(strings.NewReader(a.clipboardText))})
 		a.clipboardText = ""
 	}
+	// Taken before anything lays out: the dismiss layer needs to know which
+	// panel menus were already up, so a menu opened by this frame's press is
+	// not closed by the very press that opened it.
+	a.snapshotPanelMenus()
+	a.beginClickableFrame()
 	a.syncGroups()
-	fillMax(gtx, a.ui.Bg)
+	// The canvas carries a subtle vertical gradient; floating islands sit on
+	// top of it so panels separate by depth instead of heavy divider lines.
+	fillGradient(gtx, image.Rect(0, 0, gtx.Constraints.Max.X, gtx.Constraints.Max.Y), a.ui.BgDeep, a.ui.CanvasEnd, false)
 	a.tickFeedback(gtx)
-	return layout.Stack{Alignment: layout.NW}.Layout(gtx,
+	dims := layout.Stack{Alignment: layout.NW}.Layout(gtx,
 		layout.Stacked(func(gtx C) D { return a.workbenchColumn(gtx) }),
 		layout.Stacked(func(gtx C) D { return a.activityTipLayer(gtx) }),
 		layout.Stacked(func(gtx C) D { return a.overlayLayer(gtx) }),
 		layout.Stacked(func(gtx C) D { return a.logoMenuLayer(gtx) }),
 		layout.Stacked(func(gtx C) D { return a.toastLayer(gtx) }),
+		layout.Stacked(func(gtx C) D { return a.panelMenuDismissLayer(gtx) }),
 	)
+	a.endClickableFrame()
+	return dims
 }
 
 // --- palette model --------------------------------------------------------
@@ -1857,6 +2189,9 @@ func (a *App) rel(p string) string {
 }
 
 func (a *App) clickableMap(m map[string]*widget.Clickable, key string) *widget.Clickable {
+	if m == nil {
+		return &widget.Clickable{}
+	}
 	if m[key] == nil {
 		m[key] = &widget.Clickable{}
 	}
@@ -1884,10 +2219,49 @@ func (a *App) ensureTabMaps(t *Tab) (*widget.Clickable, *widget.Clickable) {
 }
 
 func (a *App) treeClick(p string) *widget.Clickable {
+	if a.treeClickSeen != nil {
+		a.treeClickSeen[p] = struct{}{}
+	}
+	if a.treeClicks == nil {
+		a.treeClicks = map[string]*widget.Clickable{}
+	}
 	if a.treeClicks[p] == nil {
 		a.treeClicks[p] = &widget.Clickable{}
 	}
 	return a.treeClicks[p]
+}
+
+// beginClickableFrame starts recording which keyed widget states this frame
+// actually draws, so endClickableFrame can drop the rest.
+func (a *App) beginClickableFrame() {
+	if a.treeClickSeen == nil {
+		a.treeClickSeen = map[string]struct{}{}
+	}
+	if a.tabDragSeen == nil {
+		a.tabDragSeen = map[string]struct{}{}
+	}
+	clear(a.treeClickSeen)
+	clear(a.tabDragSeen)
+}
+
+// endClickableFrame drops the keyed widget states that were not drawn this
+// frame. treeClicks and tabDrags are keyed by file path and were only ever
+// added to: browsing a large repository left one widget.Clickable behind for
+// every file it had ever shown, and closing a tab left its gesture.Drag
+// behind, for the rest of the session. A row that was not drawn cannot be
+// hovered, clicked or dragged, so dropping its state changes nothing that is
+// visible.
+func (a *App) endClickableFrame() {
+	for p := range a.treeClicks {
+		if _, ok := a.treeClickSeen[p]; !ok {
+			delete(a.treeClicks, p)
+		}
+	}
+	for p := range a.tabDrags {
+		if _, ok := a.tabDragSeen[p]; !ok {
+			delete(a.tabDrags, p)
+		}
+	}
 }
 
 // openSettingsPanel opens the modal settings card and focuses its search box.

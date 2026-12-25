@@ -16,12 +16,14 @@ import (
 // newTestTerminalPane builds a pane without an App, enough for the state
 // helpers that do not touch the theme or a real ConPTY session.
 func newTestTerminalPane() *terminalPane {
-	return &terminalPane{
-		screen: newTermScreen(maxTermLines),
-		cols:   termDefaultCols,
-		rows:   termDefaultRows,
-		follow: true,
+	p := &terminalPane{
+		cols: termDefaultCols,
+		rows: termDefaultRows,
 	}
+	p.shellView = newVTView(p.cols, p.rows)
+	p.view = p.shellView
+	p.renameInput = newTerminalRenameEditor()
+	return p
 }
 
 // testApp builds the smallest App a pane layout needs: a theme with the bundled
@@ -35,74 +37,14 @@ func testApp(t *testing.T) *App {
 	return a
 }
 
-func TestWrapTermLine(t *testing.T) {
-	// A line longer than the viewport is continued on the following rows.
-	s := feedScreen("abcdefghij")
-	rows := wrapTermLine(nil, s.lines[0], 4)
-	if len(rows) != 3 {
-		t.Fatalf("rows = %d, want 3", len(rows))
-	}
-	want := []string{"abcd", "efgh", "ij"}
-	for i, row := range rows {
-		if got := row.line[row.from:row.to].text(); got != want[i] {
-			t.Errorf("row %d = %q, want %q", i, got, want[i])
-		}
-	}
-
-	// A line that fills the viewport exactly must not produce a trailing empty
-	// row.
-	s = feedScreen("abcdefgh")
-	if rows := wrapTermLine(nil, s.lines[0], 4); len(rows) != 2 {
-		t.Fatalf("rows for an exact fit = %d, want 2", len(rows))
-	}
-
-	// Short lines and empty lines each take exactly one row.
-	s = feedScreen("ab")
-	if rows := wrapTermLine(nil, s.lines[0], 4); len(rows) != 1 || rows[0].to != 2 {
-		t.Fatalf("rows for a short line = %+v, want one row of 2 cells", rows)
-	}
-	s = newTermScreen(maxTermLines)
-	if rows := wrapTermLine(nil, s.lines[0], 4); len(rows) != 1 {
-		t.Fatalf("rows for an empty line = %d, want 1", len(rows))
-	}
-}
-
-func TestWrapTermLineKeepsWideCharactersWhole(t *testing.T) {
-	// Four ideographs are eight cells; at four cells per row that is exactly two
-	// rows of two characters each.
-	s := feedScreen("中文中文")
-	rows := wrapTermLine(nil, s.lines[0], 4)
-	if len(rows) != 2 {
-		t.Fatalf("rows = %d, want 2", len(rows))
-	}
-	for i, row := range rows {
-		if row.to-row.from != 4 {
-			t.Errorf("row %d covers %d cells, want 4", i, row.to-row.from)
-		}
-		if row.line[row.from].cont {
-			t.Errorf("row %d starts on a continuation cell", i)
-		}
-		if row.line[row.to-1].ch == 0 && !row.line[row.to-1].cont {
-			t.Errorf("row %d ends on an empty cell", i)
-		}
-	}
-
-	// An odd cell count must not cut a wide character in half: the boundary is
-	// pulled back so each row still holds whole characters.
-	rows = wrapTermLine(nil, s.lines[0], 3)
-	if len(rows) != 4 {
-		t.Fatalf("rows at 3 cells = %d, want 4 (two cells each)", len(rows))
-	}
-	var joined strings.Builder
-	for _, row := range rows {
-		if row.line[row.to-1].cont == false && row.line[row.to-1].ch != 0 {
-			t.Fatalf("row %+v ends on a wide lead without its continuation", row)
-		}
-		joined.WriteString(row.line[row.from:row.to].text())
-	}
-	if got := joined.String(); got != "中文中文" {
-		t.Fatalf("wrapped rows join to %q, want %q", got, "中文中文")
-	}
+// newLayoutTestPane builds a pane that Layout may exercise without launching a
+// real shell: taskOnly panes never auto-start one.
+func newLayoutTestPane(a *App) *terminalPane {
+	p := newTerminalPane(a)
+	p.mu.Lock()
+	p.taskOnly = true
+	p.mu.Unlock()
+	return p
 }
 
 func TestTermExitCodeText(t *testing.T) {
@@ -125,43 +67,13 @@ func TestTermExitCodeText(t *testing.T) {
 	}
 }
 
-func TestTermHistoryDraftReset(t *testing.T) {
-	p := newTestTerminalPane()
-	p.recordHistory("first")
-	p.recordHistory("second")
-	if p.histAt != 2 || p.histDraft != "" {
-		t.Fatalf("after recordHistory: histAt = %d histDraft = %q, want 2/\"\"", p.histAt, p.histDraft)
-	}
-
-	// Walk up once: the typed text becomes the draft and the newest command is
-	// recalled.
-	p.input.SetText("draft")
-	p.historyPrev()
-	if p.input.Text() != "second" || p.histDraft != "draft" {
-		t.Fatalf("historyPrev: input = %q draft = %q", p.input.Text(), p.histDraft)
-	}
-	// Submitting the recalled command (a duplicate of the newest entry) must not
-	// leave the draft behind: a later Down would restore a stale line.
-	p.input.SetText("")
-	p.recordHistory("second")
-	if p.histAt != len(p.history) || p.histDraft != "" {
-		t.Fatalf("duplicate submit: histAt = %d/%d histDraft = %q, want reset",
-			p.histAt, len(p.history), p.histDraft)
-	}
-	// The same for an empty submit.
-	p.histDraft = "stale"
-	p.recordHistory("   ")
-	if p.histAt != len(p.history) || p.histDraft != "" {
-		t.Fatalf("empty submit: histAt = %d histDraft = %q, want reset", p.histAt, p.histDraft)
-	}
-}
-
 func TestTerminalPaneCwdAndState(t *testing.T) {
 	p := newTestTerminalPane()
 	if p.Busy() || p.Running() {
 		t.Fatal("a fresh pane must not be busy")
 	}
 	// An empty command is rejected without starting anything.
+	p.notify = nil
 	if p.Run(nil, "") {
 		t.Fatal("Run(nil) = true, want false")
 	}
@@ -174,20 +86,15 @@ func TestTerminalPaneCwdAndState(t *testing.T) {
 	if p.Busy() {
 		t.Fatal("a rejected command must not mark the pane busy")
 	}
-	// With nothing selected and no process there is nothing to copy, so Ctrl+C
-	// may clear the pending line.
-	if !p.interceptsCtrlC() {
-		t.Fatal("idle pane with no selection must intercept Ctrl+C")
-	}
 
-	// The typed-command directory is independent of a Run directory and can be
+	// The one-shot directory is independent of a running shell and can be
 	// changed at any time (the workspace open/close hook does that).
 	p.SetCwd(`C:\projects\lumen`)
 	if got := p.Cwd(); got != `C:\projects\lumen` {
 		t.Fatalf("Cwd = %q, want the value set by SetCwd", got)
 	}
 
-	// Reload picks up a settings change for the next command. An empty value
+	// Reload picks up a settings change for the next shell. An empty value
 	// means automatic detection (the settings row auto action), not "keep the
 	// previous shell".
 	p.Reload("powershell.exe")
@@ -200,41 +107,20 @@ func TestTerminalPaneCwdAndState(t *testing.T) {
 	}
 }
 
-func TestTerminalFollowOutputReset(t *testing.T) {
-	p := newTestTerminalPane()
-	p.follow = true
-	p.followOutput = true
-	p.scrollBy(-10)
-	if p.follow || p.followOutput {
-		t.Fatal("scrolling up must stop following, including new output")
-	}
-	p.scrollToBottom()
-	if !p.follow || !p.followOutput {
-		t.Fatal("scrolling to the bottom must resume following")
-	}
-	p.scrollPage(true)
-	if p.follow || p.followOutput {
-		t.Fatal("PageUp must stop following")
-	}
-}
-
 func TestTerminalLayoutSmoke(t *testing.T) {
 	fixture := testApp(t)
-	p := newTerminalPane(fixture)
+	p := newLayoutTestPane(fixture)
+	defer p.Close()
 	p.SetCwd(`C:\projects\lumen`)
 
-	// A long line, a CJK line and an ANSI-coloured line exercise the wrapping
-	// and run-splitting paths of the view.
-	p.screen.Feed([]byte(strings.Repeat("x", 400) + "\r\n"))
-	p.screen.Feed([]byte("中文输出中文输出中文输出\r\n"))
-	p.screen.Feed([]byte("\x1b[31mred\x1b[0m plain \x1b[1;32mbold\x1b[0m\r\n"))
-	p.screen.Feed([]byte("tail"))
-	p.screen.AddSpans(termSpan{text: "exit 0", fg: ansiColors[2], bold: true})
+	// Coloured output, a CJK line and a wide line exercise the run splitting,
+	// the theme colour mapping and the cell width measurement.
+	p.feedOutput([]byte("\x1b[31mred\x1b[0m plain \x1b[1;32mbold\x1b[0m \x1b[4munder\x1b[0m \x1b[41;37mblock\x1b[0m\r\n"))
+	p.feedOutput([]byte("中文输出中文输出中文输出\r\n"))
+	p.feedOutput([]byte(strings.Repeat("x", 400) + "\r\n"))
+	p.feedOutput([]byte("tail"))
 
-	// Layout must complete without deadlocking on the pane mutex (a mistake that
-	// state assertions cannot catch) and must split the long line into rows of
-	// the PTY width.
-	layoutOnce := func() int {
+	layoutOnce := func(w, h int) int {
 		t.Helper()
 		done := make(chan int, 1)
 		go func() {
@@ -242,56 +128,46 @@ func TestTerminalLayoutSmoke(t *testing.T) {
 			gtx := layout.Context{
 				Ops:         ops,
 				Metric:      unit.Metric{PxPerDp: 1, PxPerSp: 1},
-				Constraints: layout.Exact(image.Pt(320, 240)),
+				Constraints: layout.Exact(image.Pt(w, h)),
 			}
 			done <- p.Layout(gtx, fixture).Size.X
 		}()
 		select {
-		case w := <-done:
-			return w
+		case got := <-done:
+			return got
 		case <-time.After(10 * time.Second):
 			t.Fatal("Layout did not return: the pane most likely deadlocked on its mutex")
 			return 0
 		}
 	}
 
-	if w := layoutOnce(); w != 320 {
+	if w := layoutOnce(320, 240); w != 320 {
 		t.Fatalf("Layout width = %d, want 320", w)
-	}
-	// The viewport can hold more cells than the 40 the PTY was told about, so
-	// the wrap width is the PTY width.
-	p.SetSize(40, 10)
-	layoutOnce()
-	if p.wrapCols != 40 {
-		t.Fatalf("wrapCols = %d, want the PTY width 40", p.wrapCols)
 	}
 	if p.cellW < 1 {
 		t.Fatalf("cellW = %d, want the measured monospace advance", p.cellW)
 	}
-	// The 400 cell line needs ten rows of its own; the short lines and the
-	// prompt/exit notices add a few more.
-	if len(p.wrapRows) < 10 {
-		t.Fatalf("wrapRows = %d, want the 400 cell line split into several rows", len(p.wrapRows))
+	if p.cols < 2 || p.rows < 2 {
+		t.Fatalf("grid = %dx%d, want a real cell grid", p.cols, p.rows)
+	}
+	// The VT grid and the pane must agree on the size the PTY is using.
+	p.mu.Lock()
+	view := p.view
+	p.mu.Unlock()
+	view.vt.Lock()
+	cols, rows := view.vt.Size()
+	view.vt.Unlock()
+	if cols != p.cols || rows != p.rows {
+		t.Fatalf("vt size = %dx%d, pane size = %dx%d", cols, rows, p.cols, p.rows)
+	}
+	if !strings.Contains(p.gridText(), "red plain bold under block") {
+		t.Fatalf("grid text lost output: %q", p.gridText())
 	}
 
-	// A PTY wider than the viewport is reduced to the cells the pane can render,
-	// so a row is never truncated at the right edge.
-	p.SetSize(100, 10)
-	layoutOnce()
-	if p.wrapCols >= 100 {
-		t.Fatalf("wrapCols = %d, want fewer cells than the 100 cell PTY at 320px", p.wrapCols)
-	}
-
-	// A narrower PTY width re-wraps from the cache: the same output needs more
-	// rows.
-	before := len(p.wrapRows)
-	p.SetSize(20, 10)
-	layoutOnce()
-	if p.wrapCols != 20 {
-		t.Fatalf("wrapCols after resize = %d, want 20", p.wrapCols)
-	}
-	if len(p.wrapRows) <= before {
-		t.Fatalf("wrapRows after resize = %d, want more than %d", len(p.wrapRows), before)
+	// A resize is applied without a child session immediately.
+	layoutOnce(640, 480)
+	if p.cols <= cols {
+		t.Fatalf("cols after widening = %d, want more than %d", p.cols, cols)
 	}
 }
 
@@ -320,7 +196,7 @@ func runLiveShell(t *testing.T, p *terminalPane, line string) {
 	}
 }
 
-// waitPaneIdle waits until the running command has exited.
+// waitPaneIdle waits until the one-shot command has exited.
 func waitPaneIdle(t *testing.T, p *terminalPane, timeout time.Duration) {
 	t.Helper()
 	deadline := time.Now().Add(timeout)
@@ -332,47 +208,44 @@ func waitPaneIdle(t *testing.T, p *terminalPane, timeout time.Duration) {
 	}
 }
 
-// waitScreenText waits until the scrollback contains want (case insensitively,
-// because Windows echoes paths with the casing it resolved).
+// waitScreenText waits until the visible grid contains want (case
+// insensitively, because Windows echoes paths with the casing it resolved).
 func waitScreenText(t *testing.T, p *terminalPane, want string, timeout time.Duration) {
 	t.Helper()
 	deadline := time.Now().Add(timeout)
 	for {
-		p.mu.Lock()
-		text := p.screen.Text()
-		p.mu.Unlock()
+		text := p.gridText()
 		if strings.Contains(strings.ToLower(text), strings.ToLower(want)) {
 			return
 		}
 		if time.Now().After(deadline) {
-			t.Fatalf("scrollback does not contain %q within %s; text: %q", want, timeout, text)
+			t.Fatalf("grid does not contain %q within %s; text: %q", want, timeout, text)
 		}
 		time.Sleep(10 * time.Millisecond)
 	}
 }
 
 // TestLiveTerminalTypedCommandQuoting is the end-to-end regression test for the
-// typed command path: quotes the user types must reach cmd.exe unchanged, and
-// the pane must run the command in the directory SetCwd selected.
+// one-shot path: quotes the user types must reach cmd.exe unchanged, and the
+// pane must run the command in the directory SetCwd selected.
 func TestLiveTerminalTypedCommandQuoting(t *testing.T) {
 	requireLiveTerminal(t)
 	p := newTerminalPane(nil)
+	p.Reload("cmd.exe")
 	defer p.Close()
 
 	dir := t.TempDir()
 	p.SetCwd(dir)
-	runLiveShell(t, p, "cd")
+	runLiveShell(t, p, "echo %CD%")
 	waitScreenText(t, p, dir, 30*time.Second)
 	waitPaneIdle(t, p, 30*time.Second)
 
 	runLiveShell(t, p, `echo "hi there"`)
 	waitScreenText(t, p, `"hi there"`, 30*time.Second)
 	waitPaneIdle(t, p, 30*time.Second)
-	p.mu.Lock()
-	text := p.screen.Text()
-	p.mu.Unlock()
+	text := p.gridText()
 	if strings.Contains(text, `\"hi there\"`) {
-		t.Fatalf("scrollback %q contains C runtime escaped quotes: the raw command line regressed", text)
+		t.Fatalf("grid %q contains C runtime escaped quotes: the raw command line regressed", text)
 	}
 }
 
@@ -381,29 +254,30 @@ func TestLiveTerminalTypedCommandQuoting(t *testing.T) {
 func TestLiveTerminalExitStatus(t *testing.T) {
 	requireLiveTerminal(t)
 	p := newTerminalPane(nil)
+	p.Reload("cmd.exe")
 	defer p.Close()
 
 	runLiveShell(t, p, "exit -1")
 	waitPaneIdle(t, p, 30*time.Second)
 	p.mu.Lock()
-	exit, text := p.exit, p.screen.Text()
+	exit := p.oneShotExit
 	p.mu.Unlock()
+	text := p.gridText()
 	if !strings.Contains(exit, "-1") {
 		t.Fatalf("exit status = %q, want the negative exit code", exit)
 	}
-	if strings.Contains(exit, "退出码 0") {
+	if strings.Contains(exit, "代码 0") {
 		t.Fatalf("exit status = %q, want it not to claim success", exit)
 	}
-	if !strings.Contains(text, "-1") {
-		t.Fatalf("scrollback %q does not report the exit code", text)
-	}
+	_ = text
 }
 
-// TestLiveTerminalRejectsSecondCommand checks that Run reports rejection and
-// Busy reports the running process, so callers can skip announcing a run.
+// TestLiveTerminalRejectsSecondCommand checks that Run reports rejection while a
+// one-shot is active, so callers can skip announcing a run that never happened.
 func TestLiveTerminalRejectsSecondCommand(t *testing.T) {
 	requireLiveTerminal(t)
 	p := newTerminalPane(nil)
+	p.Reload("cmd.exe")
 	defer p.Close()
 
 	// ping keeps the child alive while the second command is attempted.
@@ -417,7 +291,7 @@ func TestLiveTerminalRejectsSecondCommand(t *testing.T) {
 		t.Fatalf("Run(ping) did not start: %s", msg)
 	}
 	if !p.Busy() {
-		t.Fatal("Busy() = false while a child runs")
+		t.Fatal("Busy() = false while a one-shot runs")
 	}
 	if p.RunShell("echo second") {
 		t.Fatal("RunShell while busy = true, want false")

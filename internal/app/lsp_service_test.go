@@ -163,7 +163,7 @@ func newServiceWithTransport(t *testing.T, root string) (*lspService, *frameTran
 	s.mu.Lock()
 	epoch := s.stopEpoch
 	s.mu.Unlock()
-	if !s.attachClient(client, epoch) {
+	if !s.attachClient(client, epoch, s.workspaceRoot, s.configuredGopls) {
 		t.Fatal("attachClient rejected a fresh client")
 	}
 	return s, transport, client
@@ -711,7 +711,7 @@ func TestLSPServiceStopDuringStartup(t *testing.T) {
 	// The worker of the cancelled start must not resurrect the service when it
 	// finally publishes its client.
 	late := lsp.Dial(nil)
-	if s.attachClient(late, epoch) {
+	if s.attachClient(late, epoch, s.workspaceRoot, s.configuredGopls) {
 		t.Fatal("a client from a cancelled start was attached after Stop")
 	}
 	if s.Ready() {

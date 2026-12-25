@@ -22,15 +22,18 @@
 main.go                     仅解析命令行参数
 internal/app/               工作台与全部产品代码
   app.go                    App 状态、事件循环、整体布局、后台任务队列
-  view_shell.go             标题栏、标签页、窗口控件
-  view_workbench.go         Activity Bar / Sidebar / Editor / 底部面板 / Status Bar
-  view_editor.go            编辑器区域、分屏、标签页切换、欢迎页
+  design.go                 尺寸/圆角/字号令牌、渐变与岛屿阴影、文件类型着色、Toast 语义色
+  icons.go                  16 网格图标引擎（44 个图标 + 文件类型彩色徽标）、菜单图标映射
+  layout_responsive.go      响应式断点、紧凑浮层抽屉宽度/矩形、分屏轴向、面板高度预算
+  view_shell.go             岛屿头部（渐变环品牌/工作区胶囊/命令光束）、胶囊标签页（徽标/新建/截断）
+  view_workbench.go         Activity Bar / Sidebar（含紧凑浮层抽屉）/ Editor / 底部面板 / 面包屑 Go 操作
+  view_editor.go            编辑器区域、分屏、标签页切换、响应式欢迎页
   view_overlays.go          浮层遮罩、卡片定位与 overlayStack 绘制入口
   overlay_stack.go          单一有序浮层表（绘制 / Esc / closeAll / modal）
   view_status.go            状态栏内容
   commands.go               命令注册表、快捷键解析/分发
   theme.go / fonts.go       设计令牌 → material.Theme + gvcode ColorScheme；内置字体
-  widgets.go / menu.go      手绘控件、共享 clickable、Logo 菜单
+  widgets.go / menu.go      uiLabel 对齐契约、共享 clickable、countPill、Logo 菜单卡片
   files.go                  标签页、文件读写、文件树、异步工作区扫描
   folding.go / find.go      代码折叠、查找替换（字节级匹配）
   autoimport.go / import_picker.go / import_badge.go
@@ -81,11 +84,18 @@ for {
 goroutine 上依次执行这些闭包，再开始布局。这一约束避免了此前质量检测/搜索在后台
 线程调用 `updateProblems` 或 `SetText` 造成的数据竞争。
 
-根布局是一个 `layout.Stack`：
+根布局是一个 `layout.Stack`，画布为 `BgDeep → CanvasEnd` 垂直渐变：
 
-1. 工作台列：标题栏 44dp → Activity Bar 48dp + Sidebar + 编辑器列（标签页 35dp →
-   编辑器 → 底部面板）→ 状态栏 28dp。底部面板是主布局的一部分，不是浮层。
-2. 浮层：命令面板、设置、快捷键、查找、差异等模态卡片叠加全屏点击遮罩；卡片使用
+1. 工作台列（Islands）：标题栏 48dp → 透明活动轨 52dp + 侧栏圆角卡片（右缘 6dp 间隙）+
+   编辑器圆角卡片（标签页 38dp → 面包屑 30dp → 编辑器 → 底部面板，均在卡片内并被圆角裁切）
+   → 透明状态栏 28dp。侧栏/编辑器卡片由 `island()` 绘制（双层环境阴影 + 描边 + 深色顶部高光），
+   底部面板是主布局的一部分，不是浮层。
+2. 响应式档位（`layout_responsive.go`）：`< 820dp` 为紧凑布局，工作台主体改为
+   `Stack`：底层「活动栏 + 编辑列」，上层为侧栏浮层抽屉（遮罩从抽屉右侧开始，
+   活动栏始终可点）；头部去掉命令光束改为搜索图标按钮；状态栏、面包屑、标签名截断、
+   分屏轴向（强制纵向堆叠）与底部面板高度预算同步收缩。`≥ 1080dp` 显示头部工作区
+   芯片与欢迎页双栏。`a.layoutCompact` 记录最近一帧档位，打开文件后据此收起浮层侧栏。
+3. 浮层：命令面板、设置、快捷键、查找、差异等模态卡片叠加全屏点击遮罩；卡片使用
    `op.Offset` 绝对定位，不参与主列布局，因此打开/关闭不会移动编辑器。
 
 覆盖式浮层使用半透明遮罩（黑 55–70% 透明度）和不透明卡片表面、1px 描边与投影来近似原型
@@ -118,6 +128,20 @@ Gio 的事件是帧驱动的；异步来源（LSP 诊断、DAP 事件、ConPTY �
 调色板，`colorScheme()` 把 Syntax 转成 gvcode 的 `syntax.ColorScheme`。`applyTheme()` 在
 主题/强调色/字体变化时重建两者，并让已打开的编辑器重新取色。
 
+当前配色为原创 Aurora 方案：深色 *Midnight Aurora*（蓝墨画布、柔光表面、青绿 `#5fd9c8`
+与长春花蓝 `#8ea2ff`、低饱和粉彩语法色）与浅色 *Porcelain Mist*（雾面画布、白色岛屿、
+深青/靛蓝强调、斜体注释）。`newUI` 派生 `AccentSoft/AccentLine/AccentGlow/FocusRing/Hover/
+GradFrom/GradTo/GradHover*/OnAccent/CurrentLine/Shadow`（显式不透明混色，避免 Gio 线性空间下
+低 alpha 发灰；`OnAccent` 按强调色亮度自动取深墨或白色，并保证渐变两端 ≥ 4.5:1）。
+旧默认琥珀 `#f0b03c` 在 `loadSettings` 中迁移为青绿默认。
+
+`design.go` 定义圆角/高度/字号令牌、`fillGradient*`/`fillGlow`/`island` 绘制助手、
+`fileIconTint` 与 `statusToneOf`；`icons.go` 是统一的 16 网格图标引擎（`iconCanvas` 精确
+居中、`iconPen` 提供圆头端点、`drawFileBadge` 绘制颜色瓷片式文件徽标）。`widgets.go` 的
+`uiLabel` 在布局前清除 `Min.Y` 并按自然字形盒绘制，使固定行高 Flex 中的文字、图标和胶囊
+共享同一水平中线（`alignment_test.go` 锁定该契约）。完整色表、对比度与断点见
+`docs/REDESIGN.md`。
+
 字体通过 `internal/app/fonts.go` 以 `go:embed` 内置 `internal/app/assets/fonts/`：界面用 Outfit（300–700），
 代码用 JetBrains Mono（400/500/700）。启动时用这些 face 构建 `text.Shaper` 并赋给
 `material.Theme.Shaper`；typeface 列表仍保留 `Microsoft YaHei UI` 等系统字体作为
@@ -135,8 +159,15 @@ CJK/符号回退，因此离线也有完整中文渲染。
 - gutter 分三列：最左 `runGutter`（▶ 运行/测试/基准与调试暂停箭头）、`LineNumberProvider` 行号（最少 2 位宽度）、
   右侧 `marksGutter`（左半折叠箭头、右半断点圆点），最后是 `dividerGutter` 的 1px 分界线；运行、断点、
   折叠各自有独立的命中区，点击 ▶ 不会误触折叠，断点也不会压在折叠箭头上；
-- Go 高亮：`internal/app/lexer.go` 用 `go/scanner` 产出 byte offset → rune offset 的 token，
-  再传给 `SetSyntaxTokens`（关键字/字符串/数字/注释/函数/类型/内建/运算符）；
+- Go 高亮：`internal/app/lexer.go` 的 `analyzeGoSource` 用一次 `go/scanner` 遍历同时产出
+  byte/rune offset token（经共享扫描缓冲与 ASCII 快速路径）和扫描诊断，再传给
+  `SetSyntaxTokens`（关键字/字符串/数字/注释/函数/类型/内建/运算符）；`updateTabSyntaxFast`
+  同时刷新 `tab.Scan`，按键路径不再重复扫描；`runMarkers` 按行首手工解析 `func` 声明。
+- `Editor.SetText` 末尾的 `SetCaret(0,0)` 在本地 fork 中走快路径，跳过 `closestToRune`
+  触发的全文档 `fakeLayout`（打开 1500 行文件由约 20 ms / 35 MB 降到约 4 ms / 2.4 MB）。
+- 本地 fork 的第三处补丁：gutter 的当前行高亮原先在 `gutterManager.Layout` 之后绘制，
+  整条色块会盖住当前行行号；现在改为在 gutter 之前绘制，行号（当前行 86% 混色、其它行
+  56% 透明度）始终清晰可见。
 - gutter 点击通过 `gutter.InteractiveGutter.HandleClick` 路由到 `runMarker` 或
   `toggleBreakpoint`。
 
@@ -291,7 +322,11 @@ Release 保留，按行/单元格绘制半透明选区；Ctrl+C 优先复制选�
 
 - `internal/*`：各协议/客户端独立单测（假 LSP/DAP 服务器、gitignore walker、
   ConPTY live 测试按环境变量门控）。
-- 根包：Go 高亮 token、运行标记、位置换算、settings 解析、quality 输出解析、
-  terminal ANSI 测试等。
+- 根包：Go 高亮 token、单次扫描/手工 runMarkers 语义、运行标记、位置换算、settings 解析、
+  quality 输出解析、terminal ANSI 测试、响应式断点与紧凑浮层抽屉交互（`redesign_test.go`）、
+  搜索行缓存失效、欢迎页多尺寸冒烟；文字/图标光学中心、16 网格居中、全部图标渲染冒烟、
+  Aurora 默认色与渐变对比度、旧强调色迁移（`alignment_test.go`）。
+- 基准（`bench_test.go`）：按键同步路径、单次 Go 分析（ASCII/CJK）、打开 1500 行文件、
+  搜索行缓存、1440×900 整帧布局。
 - 端到端验证：截图脚本（`.scratch/capture.ps1`，本地工具）、真实 gopls/dlv/ConPTY
   冒烟、`-screenshot` 窗口截图、PE 子系统检查（`windowsgui`）。

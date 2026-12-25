@@ -2,6 +2,7 @@ package app
 
 import (
 	"encoding/json"
+	"fmt"
 	"os"
 	"path/filepath"
 	"strings"
@@ -14,6 +15,9 @@ type workspaceState struct {
 	Recent  []string        `json:"recent,omitempty"`
 	Window  *windowGeometry `json:"window,omitempty"`
 	Session *sessionState   `json:"session,omitempty"`
+	// TrustedRepos are the repository roots whose Git hooks, filters and
+	// config may run. Anything else is read-only until the user trusts it.
+	TrustedRepos []string `json:"trustedRepos,omitempty"`
 }
 
 // sessionState is the last workspace and its open files. Only cleaned, existing
@@ -290,7 +294,7 @@ func (a *App) openWorkspaceNow(root string) {
 	a.importIndexRoot = ""
 	a.importIndexSeq++
 	prev := a.settings
-	if st, err := loadSettings(a.setPath); err == nil {
+	if st, err := loadSettings(a.setPath, false); err == nil {
 		// Appearance is a session-level preference: opening another folder
 		// must not silently flip the user back to that folder's old theme.
 		st.Theme = prev.Theme
@@ -298,7 +302,10 @@ func (a *App) openWorkspaceNow(root string) {
 		st.Accent = prev.Accent
 		st.FontSize = prev.FontSize
 		st.TabSize = prev.TabSize
-		a.settings = st
+		a.settings = withUserToolPaths(st)
+		if n := declaredToolPaths(a.setPath); n > 0 {
+			a.status = fmt.Sprintf("已忽略工作区 settings.json 中的 %d 个工具路径，请在设置中重新选择", n)
+		}
 	} else if !os.IsNotExist(err) {
 		// A broken file is reported and left untouched instead of being
 		// overwritten with defaults on the next preference change.
@@ -384,7 +391,7 @@ func userSettingsPath() string {
 }
 
 func loadUserSettings() Settings {
-	if st, err := loadSettings(userSettingsPath()); err == nil {
+	if st, err := loadSettings(userSettingsPath(), true); err == nil {
 		return st
 	}
 	return defaultSettings()
@@ -514,12 +521,14 @@ func (a *App) saveSessionState() {
 func (a *App) confirmWorkspaceSwitchSave() {
 	root := a.pendingWorkspace
 	a.showWorkspaceConfirm = false
-	a.pendingWorkspace = ""
 	a.saveAll()
 	if a.anyDirty() {
+		// Keep pendingWorkspace: a save conflict interrupted the switch and the
+		// target must not be forgotten before the buffers are actually saved.
 		a.status = "仍有未保存文件，工作区未切换"
 		return
 	}
+	a.pendingWorkspace = ""
 	if root != "" {
 		a.openWorkspaceNow(root)
 	}

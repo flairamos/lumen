@@ -8,7 +8,6 @@ import (
 	"strings"
 	"time"
 
-	"gioui.org/f32"
 	"gioui.org/font"
 	"gioui.org/io/pointer"
 	"gioui.org/layout"
@@ -38,7 +37,7 @@ func (a *App) overlayLayer(gtx C) D {
 				a.closeTopOverlay()
 			}
 			return a.clkBackdrop.Layout(gtx, func(gtx C) D {
-				fillMax(gtx, color.NRGBA{A: 70})
+				fillMax(gtx, withAlpha(uiScrim(a.ui), 138))
 				return D{Size: sz}
 			})
 		}),
@@ -64,7 +63,10 @@ func (a *App) anyOverlay() bool {
 			return true
 		}
 	}
-	return a.showImportPopup || a.showLogoMenu || a.treeMenu || a.gitMenu || a.gitBranchMenu || a.tabMenu
+	// The panel context menus live in their own panels but are still overlays
+	// from the keyboard's point of view. The list lives in one place, so a new
+	// menu cannot be forgotten here.
+	return a.panelMenuOpen() || a.showImportPopup || a.showLogoMenu
 }
 
 func (a *App) overlayCards(gtx C) D {
@@ -91,71 +93,100 @@ func (a *App) treeRow(gtx C, r treeRow) D {
 		}
 	}
 	selected := a.treeSelected == r.Path
-	d := clickable(gtx, clk, pointer.CursorPointer, func(gtx C) D {
+	return clickable(gtx, clk, pointer.CursorPointer, func(gtx C) D {
 		if clickedState(clk) {
 			a.treeRowClicked(r)
 		}
-		bg := color.NRGBA{}
-		if active {
-			bg = a.ui.AccentSoft
-		} else if selected {
-			bg = a.ui.AccentSoft
-		} else if clk.Hovered() {
-			bg = a.ui.Surface3
-		}
-		sz := image.Pt(gtx.Constraints.Max.X, gtx.Dp(unit.Dp(26)))
+		sz := image.Pt(gtx.Constraints.Max.X, gtx.Dp(treeRowHeight))
 		gtx.Constraints = layout.Exact(sz)
-		fillRRect(gtx, image.Rect(0, 0, sz.X, sz.Y), bg, float32(gtx.Dp(unit.Dp(7))))
-		indent := r.Depth * 13
-		if indent > 260 {
-			indent = 260
+		rowRect := image.Rect(6, 1, sz.X-6, sz.Y-1)
+		radius := float32(gtx.Dp(unit.Dp(8)))
+		switch {
+		case active:
+			fillRRect(gtx, rowRect, a.ui.AccentSoft, radius)
+			strokeRRect(gtx, rowRect, a.ui.AccentLine, radius)
+		case selected || clk.Hovered():
+			fillRRect(gtx, rowRect, a.ui.Hover, radius)
 		}
-		layout.Inset{Left: unit.Dp(float32(indent) + 8), Right: unit.Dp(8)}.Layout(gtx, func(gtx C) D {
+		if active {
+			barH := gtx.Dp(unit.Dp(14))
+			fillGradientRRect(gtx, image.Rect(7, (sz.Y-barH)/2, 9, (sz.Y+barH)/2), 1, a.ui.GradFrom, a.ui.GradTo, false)
+		}
+		// Indent guides: a hairline per ancestor level, like modern tree views.
+		indent := r.Depth * 13
+		if indent > 230 {
+			indent = 230
+		}
+		for level := 0; level < r.Depth && level*13 <= 230; level++ {
+			x := 19 + level*13
+			paint.FillShape(gtx.Ops, withAlpha(a.ui.LineSoft, 190), clip.Rect{Min: image.Pt(x, 4), Max: image.Pt(x+1, sz.Y-4)}.Op())
+		}
+		layout.Inset{Left: unit.Dp(float32(indent) + 12), Right: unit.Dp(10)}.Layout(gtx, func(gtx C) D {
 			gtx.Constraints.Min.Y = sz.Y
-			col := a.ui.TextDim
-			if active {
-				col = a.ui.Accent
-			} else if selected {
-				col = a.ui.Text
+			textCol := a.ui.TextDim
+			if active || selected {
+				textCol = a.ui.Text
 			}
 			return layout.Flex{Axis: layout.Horizontal, Alignment: layout.Middle}.Layout(gtx,
 				layout.Rigid(func(gtx C) D {
-					d := gtx.Dp(unit.Dp(12))
-					gtx.Constraints = layout.Exact(image.Pt(d, d))
+					w := gtx.Dp(unit.Dp(14))
+					gtx.Constraints = layout.Exact(image.Pt(w, sz.Y))
 					if r.Dir {
+						d := gtx.Dp(unit.Dp(12))
+						off := op.Offset(image.Pt(0, (sz.Y-d)/2)).Push(gtx.Ops)
+						icon := icoChevronRight
 						if r.Expanded {
-							a.drawChevron(gtx, image.Pt(d, d), a.ui.TextFaint)
-						} else {
-							a.drawChevronRight(gtx, image.Pt(d, d), a.ui.TextFaint)
+							icon = icoChevronDown
 						}
+						a.drawIcon(gtx, icon, image.Pt(d, d), a.ui.TextFaint)
+						off.Pop()
 					}
-					return D{Size: image.Pt(d, d)}
+					return D{Size: image.Pt(w, sz.Y)}
 				}),
 				layout.Rigid(func(gtx C) D {
-					if !r.Dir {
-						return D{}
+					// Fixed-height slot: Flex centres the slot, and the glyph is
+					// centred inside it once (a d×d slot with an extra internal
+					// offset used to push tree icons ~5px below the row text).
+					d := gtx.Dp(unit.Dp(16))
+					gtx.Constraints = layout.Exact(image.Pt(d, sz.Y))
+					off := op.Offset(image.Pt(0, (sz.Y-d)/2)).Push(gtx.Ops)
+					if r.Dir {
+						iconCol := a.ui.TextFaint
+						if active {
+							iconCol = a.ui.Accent
+						} else if selected {
+							iconCol = a.ui.Text
+						}
+						if folderIconKind(r.Path, r.Expanded) == "git" {
+							a.drawIcon(gtx, icoFolderGit, image.Pt(d, d), iconCol)
+						} else if r.Expanded {
+							a.drawIcon(gtx, icoFolderOpen, image.Pt(d, d), iconCol)
+						} else {
+							a.drawIcon(gtx, icoFolder, image.Pt(d, d), iconCol)
+						}
+					} else {
+						tint := fileIconTint(a.ui, r.Path, active || selected)
+						a.drawFileBadge(gtx, r.Path, image.Pt(d, d), tint, active || selected)
 					}
-					d := gtx.Dp(unit.Dp(14))
-					gtx.Constraints = layout.Exact(image.Pt(d, d))
-					iconCol := a.ui.TextFaint
-					if active {
-						iconCol = a.ui.Accent
-					} else if selected {
-						iconCol = a.ui.Text
-					}
-					a.drawFolderIconForPath(gtx, r.Path, image.Pt(d, d), iconCol, r.Expanded)
-					return D{Size: image.Pt(d, d)}
+					off.Pop()
+					return D{Size: image.Pt(d, sz.Y)}
 				}),
-				layout.Rigid(func(gtx C) D { return D{Size: image.Pt(gtx.Dp(6), 0)} }),
+				layout.Rigid(func(gtx C) D { return D{Size: image.Pt(gtx.Dp(7), 0)} }),
 				layout.Rigid(func(gtx C) D {
-					return a.txt(r.Name, 12.5, col, 400).Layout(gtx)
+					weight := font.Weight(400)
+					if active || selected {
+						weight = 500
+					}
+					l := a.txt(r.Name, unit.Sp(12.5), textCol, weight)
+					l.MaxLines = 1
+					return l.Layout(gtx)
 				}),
 				layout.Flexed(1, flexFill),
 				layout.Rigid(func(gtx C) D {
 					if !dirty {
 						return D{Size: image.Pt(0, 0)}
 					}
-					d := gtx.Dp(unit.Dp(7))
+					d := gtx.Dp(unit.Dp(6))
 					gtx.Constraints = layout.Exact(image.Pt(d, d))
 					paint.FillShape(gtx.Ops, a.ui.Accent, clip.Ellipse{Max: image.Pt(d, d)}.Op(gtx.Ops))
 					return D{Size: image.Pt(d, d)}
@@ -164,31 +195,6 @@ func (a *App) treeRow(gtx C, r treeRow) D {
 		})
 		return D{Size: sz}
 	})
-	// a.treeRowSecondary(gtx, r)
-	return d
-}
-
-func (a *App) drawFolderIcon(gtx C, sz image.Point, col color.NRGBA, open bool) {
-	w, h := float32(sz.X), float32(sz.Y)
-	var p clip.Path
-	p.Begin(gtx.Ops)
-	if open {
-		p.MoveTo(f32.Pt(w*0.12, h*0.34))
-		p.LineTo(f32.Pt(w*0.38, h*0.34))
-		p.LineTo(f32.Pt(w*0.48, h*0.46))
-		p.LineTo(f32.Pt(w*0.88, h*0.46))
-		p.LineTo(f32.Pt(w*0.82, h*0.80))
-		p.LineTo(f32.Pt(w*0.18, h*0.80))
-	} else {
-		p.MoveTo(f32.Pt(w*0.14, h*0.30))
-		p.LineTo(f32.Pt(w*0.40, h*0.30))
-		p.LineTo(f32.Pt(w*0.50, h*0.42))
-		p.LineTo(f32.Pt(w*0.86, h*0.42))
-		p.LineTo(f32.Pt(w*0.86, h*0.80))
-		p.LineTo(f32.Pt(w*0.14, h*0.80))
-		p.Close()
-	}
-	paint.FillShape(gtx.Ops, col, clip.Stroke{Path: p.End(), Width: 1.25}.Op())
 }
 
 // folderIconKind classifies a directory so callers can pick a glyph variant.
@@ -210,31 +216,37 @@ func folderIconKind(path string, open bool) string {
 	return "folder"
 }
 
+// fileIconKind classifies a file by its lower-case extension so the tree can
+// draw a distinguishing glyph. Unknown extensions fall back to "text".
+func fileIconKind(path string) string {
+	switch strings.ToLower(filepath.Ext(path)) {
+	case ".go", ".mod", ".sum":
+		return "go"
+	case ".json", ".jsonc":
+		return "json"
+	case ".yaml", ".yml", ".toml":
+		return "yaml"
+	case ".md", ".markdown":
+		return "md"
+	case ".png", ".jpg", ".jpeg", ".gif", ".webp", ".bmp", ".ico", ".svg":
+		return "image"
+	case ".lock":
+		return "lock"
+	}
+	return "text"
+}
+
+// drawTreeFileIcon draws a 14dp document glyph plus at most two small
+// kind-specific marks. It runs for every visible file row on every frame, so
+// the marks are pure clip paths: no text shaping, no string building and no
+// closures. All colours come from col, so light/dark themes need no branch.
+
 // drawFolderIconForPath draws the plain folder variant plus the small branch
 // mark that identifies a .git directory. It leaves drawFolderIcon's signature
 // untouched so existing tree call sites keep compiling.
-func (a *App) drawFolderIconForPath(gtx C, path string, sz image.Point, col color.NRGBA, open bool) {
-	a.drawFolderIcon(gtx, sz, col, open)
-	if folderIconKind(path, open) == "git" {
-		a.drawFolderGitMark(gtx, sz, col)
-	}
-}
 
 // drawFolderGitMark adds a tiny branch glyph (trunk, branch, two nodes) inside
 // the folder body. It only uses the caller-provided colour.
-func (a *App) drawFolderGitMark(gtx C, sz image.Point, col color.NRGBA) {
-	w, h := float32(sz.X), float32(sz.Y)
-	var p clip.Path
-	p.Begin(gtx.Ops)
-	p.MoveTo(f32.Pt(w*0.42, h*0.52))
-	p.LineTo(f32.Pt(w*0.42, h*0.70))
-	p.MoveTo(f32.Pt(w*0.42, h*0.62))
-	p.LineTo(f32.Pt(w*0.58, h*0.54))
-	paint.FillShape(gtx.Ops, col, clip.Stroke{Path: p.End(), Width: max(float32(0.9), w*0.08)}.Op())
-	r := w * 0.065
-	fillEllipsePx(gtx, w*0.42, h*0.52, r, r, col)
-	fillEllipsePx(gtx, w*0.58, h*0.54, r, r, col)
-}
 
 // --- palette --------------------------------------------------------------
 
@@ -244,48 +256,44 @@ func (a *App) paletteOverlay(gtx C) D {
 		a.palQuery = a.palInput.Text()
 		a.refreshPalette()
 	}
-	w := min(gtx.Dp(unit.Dp(660)), sz.X-gtx.Dp(unit.Dp(48)))
-	top := int(float32(sz.Y) * 0.16)
-	if top < gtx.Dp(unit.Dp(80)) {
-		top = gtx.Dp(unit.Dp(80))
+	w := min(gtx.Dp(unit.Dp(680)), sz.X-gtx.Dp(unit.Dp(32)))
+	top := int(float32(sz.Y) * 0.14)
+	if top < gtx.Dp(unit.Dp(64)) {
+		top = gtx.Dp(unit.Dp(64))
 	}
-	h := min(gtx.Dp(unit.Dp(560)), sz.Y-top-gtx.Dp(unit.Dp(48)))
-	if h < gtx.Dp(unit.Dp(280)) {
-		h = gtx.Dp(unit.Dp(280))
+	h := min(gtx.Dp(unit.Dp(580)), sz.Y-top-gtx.Dp(unit.Dp(36)))
+	if h < gtx.Dp(unit.Dp(260)) {
+		h = gtx.Dp(unit.Dp(260))
 	}
 	x := (sz.X - w) / 2
 	content := func(gtx C) D {
 		gtx.Constraints.Min = image.Pt(w, h)
 		return layout.Flex{Axis: layout.Vertical}.Layout(gtx,
 			layout.Rigid(func(gtx C) D {
-				return layout.Inset{Left: unit.Dp(16), Right: unit.Dp(12), Top: unit.Dp(13), Bottom: unit.Dp(13)}.Layout(gtx, func(gtx C) D {
+				return layout.Inset{Left: unit.Dp(18), Right: unit.Dp(14), Top: unit.Dp(15), Bottom: unit.Dp(13)}.Layout(gtx, func(gtx C) D {
 					return layout.Flex{Axis: layout.Horizontal, Alignment: layout.Middle}.Layout(gtx,
 						layout.Rigid(func(gtx C) D {
-							d := gtx.Dp(unit.Dp(16))
+							d := gtx.Dp(unit.Dp(18))
 							gtx.Constraints = layout.Exact(image.Pt(d, d))
-							// Optical nudge: the magnifier ring sits a hair high
-							// against the editor placeholder baseline.
-							st := op.Offset(image.Pt(0, gtx.Dp(unit.Dp(1)))).Push(gtx.Ops)
-							a.drawSearchIcon(gtx, image.Pt(d, d), a.ui.Accent)
-							st.Pop()
+							a.drawIcon(gtx, icoSearch, image.Pt(d, d), a.ui.Accent)
 							return D{Size: image.Pt(d, d)}
 						}),
-						layout.Rigid(func(gtx C) D { return D{Size: image.Pt(gtx.Dp(10), 0)} }),
+						layout.Rigid(func(gtx C) D { return D{Size: image.Pt(gtx.Dp(12), 0)} }),
 						layout.Flexed(1, func(gtx C) D {
-							gtx.Constraints.Min.Y = gtx.Dp(unit.Dp(24))
-							style := material.Editor(a.th, &a.palInput, trText("搜索文件或命令…"))
-							style.TextSize = unit.Sp(14.5)
+							gtx.Constraints.Min.Y = gtx.Dp(unit.Dp(28))
+							style := material.Editor(a.th, &a.palInput, trText("搜索文件、命令或跳转…"))
+							style.TextSize = unit.Sp(15)
 							style.Color = a.ui.Text
 							style.HintColor = a.ui.TextFaint
 							style.SelectionColor = a.ui.SelectionBg
 							return style.Layout(gtx)
 						}),
 						layout.Rigid(func(gtx C) D {
-							d := gtx.Dp(unit.Dp(30))
-							gtx.Constraints = layout.Exact(image.Pt(d, gtx.Dp(unit.Dp(21))))
-							fillRRect(gtx, image.Rect(0, 0, gtx.Constraints.Max.X, gtx.Constraints.Max.Y), a.ui.Surface3, float32(gtx.Dp(unit.Dp(5))))
-							strokeRRect(gtx, image.Rect(0, 0, gtx.Constraints.Max.X, gtx.Constraints.Max.Y), a.ui.Line, float32(gtx.Dp(unit.Dp(5))))
-							return layout.Center.Layout(gtx, a.txt("Esc", 10, a.ui.TextFaint, 500).Layout)
+							w2, h2 := gtx.Dp(unit.Dp(38)), gtx.Dp(unit.Dp(22))
+							gtx.Constraints = layout.Exact(image.Pt(w2, h2))
+							fillRRect(gtx, image.Rect(0, 0, w2, h2), a.ui.Surface2, float32(gtx.Dp(unit.Dp(6))))
+							strokeRRect(gtx, image.Rect(0, 0, w2, h2), a.ui.LineSoft, float32(gtx.Dp(unit.Dp(6))))
+							return layout.Center.Layout(gtx, a.txt("Esc", textMicro, a.ui.TextFaint, 600).Layout)
 						}),
 					)
 				})
@@ -293,9 +301,9 @@ func (a *App) paletteOverlay(gtx C) D {
 			layout.Rigid(func(gtx C) D { return a.hline(gtx, a.ui.LineSoft) }),
 			layout.Flexed(1, func(gtx C) D {
 				if len(a.palItems) == 0 {
-					return layout.Center.Layout(gtx, a.txt("没有匹配项", 12.5, a.ui.TextFaint, 400).Layout)
+					return a.emptyState(gtx, "search", "没有匹配项", "换个关键词试试", "", nil)
 				}
-				return layout.Inset{Left: unit.Dp(7), Right: unit.Dp(7), Top: unit.Dp(7), Bottom: unit.Dp(7)}.Layout(gtx, func(gtx C) D {
+				return layout.Inset{Left: unit.Dp(8), Right: unit.Dp(8), Top: unit.Dp(6), Bottom: unit.Dp(8)}.Layout(gtx, func(gtx C) D {
 					return a.palList.Layout(gtx, len(a.palItems), func(gtx C, i int) D {
 						return a.paletteGroupedRow(gtx, i)
 					})
@@ -303,20 +311,64 @@ func (a *App) paletteOverlay(gtx C) D {
 			}),
 			layout.Rigid(func(gtx C) D { return a.hline(gtx, a.ui.LineSoft) }),
 			layout.Rigid(func(gtx C) D {
-				gtx.Constraints.Min.Y = gtx.Dp(unit.Dp(30))
-				return layout.Inset{Left: unit.Dp(16), Right: unit.Dp(16)}.Layout(gtx, func(gtx C) D {
+				return layout.Inset{Left: unit.Dp(16), Right: unit.Dp(16), Top: unit.Dp(8), Bottom: unit.Dp(8)}.Layout(gtx, func(gtx C) D {
 					return layout.Flex{Axis: layout.Horizontal, Alignment: layout.Middle}.Layout(gtx,
-						layout.Rigid(a.txt("↑↓ 选择", 11, a.ui.TextFaint, 400).Layout),
+						layout.Rigid(a.keyHint(gtx, "↑↓", "选择")),
 						layout.Rigid(func(gtx C) D { return D{Size: image.Pt(gtx.Dp(14), 0)} }),
-						layout.Rigid(a.txt("Enter 执行", 11, a.ui.TextFaint, 400).Layout),
+						layout.Rigid(a.keyHint(gtx, "Enter", "执行")),
 						layout.Rigid(func(gtx C) D { return D{Size: image.Pt(gtx.Dp(14), 0)} }),
-						layout.Rigid(a.txt("Esc 关闭", 11, a.ui.TextFaint, 400).Layout),
+						layout.Rigid(a.keyHint(gtx, "Esc", "关闭")),
 					)
 				})
 			}),
 		)
 	}
 	return a.cardAtPx(gtx, x, top, w, h, content)
+}
+
+// keyHint renders a keycap plus a short label for footers.
+func (a *App) keyHint(gtx C, key, label string) layout.Widget {
+	return func(gtx C) D {
+		return layout.Flex{Axis: layout.Horizontal, Alignment: layout.Middle}.Layout(gtx,
+			layout.Rigid(func(gtx C) D { return a.keycap(gtx, key) }),
+			layout.Rigid(func(gtx C) D { return D{Size: image.Pt(gtx.Dp(6), 0)} }),
+			layout.Rigid(a.txt(label, textTiny, a.ui.TextFaint, 400).Layout),
+		)
+	}
+}
+
+// keycap draws a small keyboard-key chip.
+// keycapParts measures a keycap, records its label and returns the label's own
+// box, so a caller that only needs the size does not have to draw it.
+func (a *App) keycapParts(gtx C, key string) (sz, label image.Point, call op.CallOp) {
+	measure := gtx
+	measure.Constraints.Min = image.Point{}
+	macro := op.Record(gtx.Ops)
+	dims := layout.Inset{Left: unit.Dp(6), Right: unit.Dp(6), Top: unit.Dp(2), Bottom: unit.Dp(2)}.Layout(measure, func(gtx C) D {
+		l := a.mono(key, unit.Sp(9.5), a.ui.TextDim)
+		l.Font.Weight = 500
+		return l.Layout(gtx)
+	})
+	call = macro.Stop()
+	sz = image.Pt(max(dims.Size.X, gtx.Dp(unit.Dp(18))), max(dims.Size.Y, gtx.Dp(unit.Dp(18))))
+	return sz, dims.Size, call
+}
+
+// keycapSize measures a keycap without drawing it.
+func (a *App) keycapSize(gtx C, key string) image.Point {
+	sz, _, _ := a.keycapParts(gtx, key)
+	return sz
+}
+
+func (a *App) keycap(gtx C, key string) D {
+	sz, label, call := a.keycapParts(gtx, key)
+	gtx.Constraints = layout.Exact(sz)
+	fillRRect(gtx, image.Rect(0, 0, sz.X, sz.Y), a.ui.Surface2, float32(gtx.Dp(unit.Dp(5))))
+	strokeRRect(gtx, image.Rect(0, 0, sz.X, sz.Y), a.ui.LineSoft, float32(gtx.Dp(unit.Dp(5))))
+	off := op.Offset(image.Pt((sz.X-label.X)/2, (sz.Y-label.Y)/2)).Push(gtx.Ops)
+	call.Add(gtx.Ops)
+	off.Pop()
+	return D{Size: sz}
 }
 
 func (a *App) paletteGroupedRow(gtx C, i int) D {
@@ -328,8 +380,8 @@ func (a *App) paletteGroupedRow(gtx C, i int) D {
 				return D{Size: image.Pt(gtx.Constraints.Max.X, 0)}
 			}
 			gtx.Constraints.Min.X = gtx.Constraints.Max.X
-			return layout.Inset{Left: unit.Dp(9), Right: unit.Dp(9), Top: unit.Dp(9), Bottom: unit.Dp(5)}.Layout(gtx, func(gtx C) D {
-				return a.txt(it.Category, 10, a.ui.TextFaint, 600).Layout(gtx)
+			return layout.Inset{Left: unit.Dp(10), Right: unit.Dp(10), Top: unit.Dp(10), Bottom: unit.Dp(5)}.Layout(gtx, func(gtx C) D {
+				return a.txt(it.Category, textTiny, a.ui.TextFaint, 600).Layout(gtx)
 			})
 		}),
 		layout.Rigid(func(gtx C) D { return a.paletteRow(gtx, i, it) }),
@@ -344,37 +396,51 @@ func (a *App) paletteRow(gtx C, i int, it palItem) D {
 			a.runPaletteSelection()
 			return D{Size: image.Pt(0, 0)}
 		}
-		bg := color.NRGBA{}
-		if i == a.palSel {
-			bg = a.ui.AccentSoft
-		} else if clk.Hovered() {
-			bg = a.ui.Surface3
-		}
-		sz := image.Pt(gtx.Constraints.Max.X, gtx.Dp(unit.Dp(34)))
+		sel := i == a.palSel
+		sz := image.Pt(gtx.Constraints.Max.X, gtx.Dp(unit.Dp(38)))
 		gtx.Constraints = layout.Exact(sz)
-		fillRRect(gtx, image.Rect(0, 0, sz.X, sz.Y), bg, float32(gtx.Dp(unit.Dp(8))))
-		layout.Inset{Left: unit.Dp(10), Right: unit.Dp(10)}.Layout(gtx, func(gtx C) D {
+		radius := float32(gtx.Dp(unit.Dp(10)))
+		switch {
+		case sel:
+			fillRRect(gtx, image.Rect(0, 0, sz.X, sz.Y), a.ui.AccentSoft, radius)
+			strokeRRect(gtx, image.Rect(0, 0, sz.X, sz.Y), a.ui.AccentLine, radius)
+		case clk.Hovered():
+			fillRRect(gtx, image.Rect(0, 0, sz.X, sz.Y), a.ui.Hover, radius)
+		}
+		layout.Inset{Left: unit.Dp(10), Right: unit.Dp(12)}.Layout(gtx, func(gtx C) D {
 			gtx.Constraints.Min.Y = sz.Y
 			col := a.ui.TextDim
 			iconCol := a.ui.TextFaint
-			if i == a.palSel {
+			if sel {
 				col = a.ui.Text
 				iconCol = a.ui.Accent
+			} else if clk.Hovered() {
+				col = a.ui.Text
 			}
 			return layout.Flex{Axis: layout.Horizontal, Alignment: layout.Middle}.Layout(gtx,
 				layout.Rigid(func(gtx C) D {
-					d := gtx.Dp(unit.Dp(15))
+					d := gtx.Dp(unit.Dp(16))
 					gtx.Constraints = layout.Exact(image.Pt(d, d))
 					a.drawMenuIcon(gtx, paletteIconFor(it), image.Pt(d, d), iconCol)
 					return D{Size: image.Pt(d, d)}
 				}),
-				layout.Rigid(func(gtx C) D { return D{Size: image.Pt(gtx.Dp(10), 0)} }),
-				layout.Flexed(1, func(gtx C) D { return a.txt(it.Label, 13, col, 400).Layout(gtx) }),
+				layout.Rigid(func(gtx C) D { return D{Size: image.Pt(gtx.Dp(11), 0)} }),
+				layout.Flexed(1, func(gtx C) D {
+					weight := font.Weight(400)
+					if sel {
+						weight = 500
+					}
+					l := a.txt(it.Label, textBody, col, weight)
+					l.MaxLines = 1
+					return l.Layout(gtx)
+				}),
 				layout.Rigid(func(gtx C) D {
 					if it.Detail == "" {
 						return D{Size: image.Pt(0, 0)}
 					}
-					return a.txt(it.Detail, 10.5, a.ui.TextFaint, 400).Layout(gtx)
+					l := a.mono(it.Detail, unit.Sp(10), a.ui.TextFaint)
+					l.MaxLines = 1
+					return l.Layout(gtx)
 				}),
 			)
 		})
@@ -524,7 +590,12 @@ func (a *App) cardAtPx(gtx C, x, y, w, h int, content layout.Widget) D {
 			}),
 			layout.Stacked(func(gtx C) D {
 				gtx.Constraints = layout.Exact(image.Pt(w, h))
-				return a.card(gtx, content, layout.UniformInset(0), unit.Dp(14), a.ui.Surface2, a.ui.Line)
+				rect := image.Rect(0, 0, w, h)
+				radius := float32(gtx.Dp(radiusXl))
+				a.island(gtx, rect, radius, a.ui.SurfaceHi, a.ui.Line, true)
+				stack := clip.UniformRRect(rect, int(radius)).Push(gtx.Ops)
+				defer stack.Pop()
+				return content(gtx)
 			}),
 		)
 	})
@@ -542,9 +613,9 @@ func (a *App) settingsOverlay(gtx C) D {
 		gtx.Constraints.Min = image.Pt(w, h)
 		return layout.Flex{Axis: layout.Vertical}.Layout(gtx,
 			layout.Rigid(func(gtx C) D {
-				return layout.Inset{Left: unit.Dp(20), Right: unit.Dp(10), Top: unit.Dp(8), Bottom: unit.Dp(6)}.Layout(gtx, func(gtx C) D {
+				return layout.Inset{Left: unit.Dp(22), Right: unit.Dp(12), Top: unit.Dp(14), Bottom: unit.Dp(12)}.Layout(gtx, func(gtx C) D {
 					return layout.Flex{Axis: layout.Horizontal, Alignment: layout.Middle}.Layout(gtx,
-						layout.Rigid(a.txt("设置", 13, a.ui.Text, 600).Layout),
+						layout.Rigid(a.txt("设置", unit.Sp(15), a.ui.Text, 600).Layout),
 						layout.Rigid(func(gtx C) D { return D{Size: image.Pt(gtx.Dp(18), 0)} }),
 						layout.Rigid(func(gtx C) D {
 							if a.settingsInput.Text() != a.settingsFilter {
@@ -552,8 +623,8 @@ func (a *App) settingsOverlay(gtx C) D {
 								a.settingsList.Position.First = 0
 								a.settingsList.Position.Offset = 0
 							}
-							return fixedSize(gtx, 240, 28, func(gtx C) D {
-								return a.textField(gtx, &a.settingsInput, "搜索设置…", 28, 7)
+							return fixedSize(gtx, 250, 30, func(gtx C) D {
+								return a.textField(gtx, &a.settingsInput, "搜索设置…", 30, 9)
 							})
 						}),
 						layout.Flexed(1, flexFill),
@@ -562,7 +633,7 @@ func (a *App) settingsOverlay(gtx C) D {
 						}),
 						layout.Rigid(func(gtx C) D { return D{Size: image.Pt(gtx.Dp(6), 0)} }),
 						layout.Rigid(func(gtx C) D {
-							return a.iconButton(gtx, &a.clkSettingsClose, "×", 14, a.ui.TextFaint, func() { a.showSettings = false })
+							return a.iconButton(gtx, &a.clkSettingsClose, "×", 16, a.ui.TextFaint, func() { a.showSettings = false })
 						}),
 					)
 				})
@@ -611,7 +682,7 @@ func (a *App) settingsRows() []layout.Widget {
 					// The row is exactly 40dp tall; do not pass that down as the
 					// label minimum or the text sticks to the top of the box.
 					gtx.Constraints.Min.Y = 0
-					return layout.Inset{Left: unit.Dp(20)}.Layout(gtx, a.txtRaw(label, 12, ui.TextDim, 400).Layout)
+					return layout.Inset{Left: unit.Dp(22)}.Layout(gtx, a.txtRaw(label, unit.Sp(12.5), ui.TextDim, 400).Layout)
 				}),
 				layout.Rigid(func(gtx C) D {
 					gtx.Constraints.Min.Y = 0
@@ -623,8 +694,8 @@ func (a *App) settingsRows() []layout.Widget {
 	section := func(title string) layout.Widget {
 		sections++
 		return func(gtx C) D {
-			return layout.Inset{Left: unit.Dp(20), Top: unit.Dp(12), Bottom: unit.Dp(3)}.Layout(gtx,
-				a.txt(title, 10.5, ui.TextFaint, 600).Layout)
+			return layout.Inset{Left: unit.Dp(22), Top: unit.Dp(14), Bottom: unit.Dp(4)}.Layout(gtx,
+				a.txt(title, textTiny, ui.TextFaint, 600).Layout)
 		}
 	}
 	darkClk, lightClk := &a.clkThemeDark, &a.clkThemeLight
@@ -778,23 +849,43 @@ func (a *App) settingsRows() []layout.Widget {
 			)
 		}),
 		row("终端 shell", func(gtx C) D {
-			return layout.Flex{Axis: layout.Horizontal, Alignment: layout.Middle}.Layout(gtx,
+			current := "自动"
+			if a.terminalPane != nil {
+				current = a.terminalPane.ShellDisplay()
+			}
+			children := []layout.FlexChild{
 				layout.Rigid(func(gtx C) D {
-					label := "自动"
-					if a.terminalPane != nil {
-						label = a.terminalPane.ShellDisplay()
-					}
-					return a.txt(label, 12, ui.Text, 500).Layout(gtx)
+					return a.txt(current, 12, ui.Text, 500).Layout(gtx)
 				}),
 				layout.Rigid(func(gtx C) D { return D{Size: image.Pt(gtx.Dp(10), 0)} }),
-				layout.Rigid(func(gtx C) D {
-					return a.settingsSmallAction(gtx, "shell.pick", "选择…", func() { a.pickTerminalShellAsync() })
-				}),
+			}
+			// Offer one-click switches to every shell this machine actually
+			// has, so the user never has to browse for a path. The active
+			// shell is highlighted; "自动" clears the setting back to
+			// detection, and "更多…" keeps the native picker for exotic
+			// custom wrappers.
+			for i, sh := range a.detectedShells() {
+				i, sh := i, sh
+				children = append(children, layout.Rigid(func(gtx C) D {
+					return a.settingsSmallAction(gtx,
+						fmt.Sprintf("shell.switch.%d", i), sh.label,
+						func() { a.setTerminalShell(sh.path) })
+				}))
+				children = append(children, layout.Rigid(func(gtx C) D {
+					return D{Size: image.Pt(gtx.Dp(4), 0)}
+				}))
+			}
+			children = append(children,
 				layout.Rigid(func(gtx C) D { return D{Size: image.Pt(gtx.Dp(6), 0)} }),
 				layout.Rigid(func(gtx C) D {
 					return a.settingsSmallAction(gtx, "shell.auto", "自动", func() { a.autoTerminalShell() })
 				}),
+				layout.Rigid(func(gtx C) D { return D{Size: image.Pt(gtx.Dp(6), 0)} }),
+				layout.Rigid(func(gtx C) D {
+					return a.settingsSmallAction(gtx, "shell.pick", "更多…", func() { a.pickTerminalShellAsync() })
+				}),
 			)
+			return layout.Flex{Axis: layout.Horizontal, Alignment: layout.Middle}.Layout(gtx, children...)
 		}),
 		section("配置"),
 		row("settings.json", func(gtx C) D {
@@ -831,12 +922,26 @@ func (a *App) linkButton(gtx C, id, label string, fn func()) D {
 		if clickedState(clk) && fn != nil {
 			fn()
 		}
+		bg := color.NRGBA{}
+		if clk.Hovered() {
+			bg = a.ui.AccentSoft
+		}
 		col := a.ui.Accent
 		if clk.Hovered() {
 			col = a.ui.Accent2
 		}
-		return layout.Inset{Left: unit.Dp(6), Right: unit.Dp(6), Top: unit.Dp(3), Bottom: unit.Dp(3)}.Layout(gtx,
-			a.txt(label, 11, col, 500).Layout)
+		measure := gtx
+		measure.Constraints.Min = image.Point{}
+		macro := op.Record(gtx.Ops)
+		dims := layout.Inset{Left: unit.Dp(9), Right: unit.Dp(9), Top: unit.Dp(4), Bottom: unit.Dp(4)}.Layout(measure, func(gtx C) D {
+			return a.txt(label, textSmall, col, 600).Layout(gtx)
+		})
+		call := macro.Stop()
+		sz := dims.Size
+		gtx.Constraints = layout.Exact(sz)
+		fillRRect(gtx, image.Rect(0, 0, sz.X, sz.Y), bg, float32(sz.Y)/2)
+		call.Add(gtx.Ops)
+		return D{Size: sz}
 	})
 }
 
@@ -845,22 +950,35 @@ func (a *App) segment(gtx C, clk *widget.Clickable, label string, active bool, f
 		if clickedState(clk) {
 			fn()
 		}
-		sz := image.Pt(gtx.Dp(unit.Dp(54)), gtx.Dp(unit.Dp(26)))
+		sz := image.Pt(gtx.Dp(unit.Dp(58)), gtx.Dp(unit.Dp(28)))
 		gtx.Constraints = layout.Exact(sz)
-		bg := a.ui.Surface3
+		radius := float32(gtx.Dp(unit.Dp(8)))
+		bg := a.ui.Surface2
+		border := color.NRGBA{}
 		col := a.ui.TextDim
 		if active {
 			bg = a.ui.AccentSoft
+			border = a.ui.AccentLine
 			col = a.ui.Accent
+		} else if clk.Hovered() {
+			bg = a.ui.Surface3
+			col = a.ui.Text
 		}
-		fillRRect(gtx, image.Rect(0, 0, sz.X, sz.Y), bg, float32(gtx.Dp(unit.Dp(7))))
-		layout.Center.Layout(gtx, a.txtRaw(label, 11.5, col, 500).Layout)
+		fillRRect(gtx, image.Rect(0, 0, sz.X, sz.Y), bg, radius)
+		if border.A != 0 {
+			strokeRRect(gtx, image.Rect(0, 0, sz.X, sz.Y), border, radius)
+		}
+		weight := font.Weight(500)
+		if active {
+			weight = 600
+		}
+		layout.Center.Layout(gtx, a.txt(label, textSmall, col, weight).Layout)
 		return D{Size: sz}
 	})
 }
 
 func (a *App) accentSwatches() layout.Widget {
-	accents := []string{"#f0b03c", "#4fd1c5", "#f2758a", "#7aa2f7", "#8fbf6b"}
+	accents := accentPresets
 	return func(gtx C) D {
 		return layout.Inset{Left: unit.Dp(20)}.Layout(gtx, func(gtx C) D {
 			clicks := make([]layout.FlexChild, 0, len(accents)*2)
@@ -900,11 +1018,18 @@ func (a *App) stepButton(gtx C, id, label string, fn func()) D {
 		if clickedState(clk) {
 			fn()
 		}
-		sz := image.Pt(gtx.Dp(unit.Dp(26)), gtx.Dp(unit.Dp(26)))
+		sz := image.Pt(gtx.Dp(unit.Dp(28)), gtx.Dp(unit.Dp(28)))
 		gtx.Constraints = layout.Exact(sz)
-		fillRRect(gtx, image.Rect(0, 0, sz.X, sz.Y), a.ui.Surface3, float32(gtx.Dp(unit.Dp(7))))
+		radius := float32(gtx.Dp(unit.Dp(8)))
+		bg, border := a.ui.Surface2, a.ui.LineSoft
+		col := a.ui.TextDim
+		if clk.Hovered() {
+			bg, border, col = a.ui.Surface3, a.ui.Line, a.ui.Text
+		}
+		fillRRect(gtx, image.Rect(0, 0, sz.X, sz.Y), bg, radius)
+		strokeRRect(gtx, image.Rect(0, 0, sz.X, sz.Y), border, radius)
 		layout.Center.Layout(gtx, func(gtx C) D {
-			l := a.txtRaw(label, 13, a.ui.TextDim, 500)
+			l := a.txt(label, textBody, col, 500)
 			l.Font = font.Font{Typeface: uiFace}
 			return l.Layout(gtx)
 		})
@@ -931,7 +1056,7 @@ func (a *App) closeConfirmOverlay(gtx C) D {
 			}),
 			layout.Rigid(func(gtx C) D {
 				return layout.Inset{Left: unit.Dp(18), Right: unit.Dp(18), Bottom: unit.Dp(14)}.Layout(gtx,
-					a.txt(fmt.Sprintf("%s 尚未保存，确定要关闭吗？", name), 12, a.ui.TextDim, 400).Layout)
+					a.txt(fmt.Sprintf(trText("%s 尚未保存，确定要关闭吗？"), name), 12, a.ui.TextDim, 400).Layout)
 			}),
 			layout.Flexed(1, func(gtx C) D {
 				return layout.Inset{Left: unit.Dp(16), Right: unit.Dp(16), Bottom: unit.Dp(14)}.Layout(gtx, func(gtx C) D {
@@ -990,28 +1115,37 @@ func (a *App) confirmButton(gtx C, id, label string, danger bool, fn func()) D {
 
 func (a *App) keysOverlay(gtx C) D {
 	sz := gtx.Constraints.Max
-	w := min(gtx.Dp(unit.Dp(720)), sz.X-gtx.Dp(unit.Dp(60)))
-	h := min(gtx.Dp(unit.Dp(640)), sz.Y-gtx.Dp(unit.Dp(110)))
+	w := min(gtx.Dp(unit.Dp(740)), sz.X-gtx.Dp(unit.Dp(48)))
+	h := min(gtx.Dp(unit.Dp(660)), sz.Y-gtx.Dp(unit.Dp(96)))
 	x, y := (sz.X-w)/2, (sz.Y-h)/2
 	groups := a.keyHelpGroups()
 	content := func(gtx C) D {
 		gtx.Constraints.Min = image.Pt(w, h)
 		return layout.Flex{Axis: layout.Vertical}.Layout(gtx,
 			layout.Rigid(func(gtx C) D {
-				return layout.Inset{Left: unit.Dp(20), Right: unit.Dp(10), Top: unit.Dp(9), Bottom: unit.Dp(7)}.Layout(gtx, func(gtx C) D {
+				// A refused binding is visible here: the user must learn that
+				// the chord still belongs to the other command.
+				if len(a.keyConflicts) == 0 {
+					return D{}
+				}
+				return layout.Inset{Left: unit.Dp(22), Right: unit.Dp(12), Top: unit.Dp(8)}.Layout(gtx,
+					a.txt(fmt.Sprintf(trText("%d 个自定义快捷键已被占用而未生效"), len(a.keyConflicts)), textTiny, a.ui.Warn, 500).Layout)
+			}),
+			layout.Rigid(func(gtx C) D {
+				return layout.Inset{Left: unit.Dp(22), Right: unit.Dp(12), Top: unit.Dp(16), Bottom: unit.Dp(14)}.Layout(gtx, func(gtx C) D {
 					return layout.Flex{Axis: layout.Horizontal, Alignment: layout.Middle}.Layout(gtx,
 						layout.Rigid(func(gtx C) D {
 							return layout.Flex{Axis: layout.Vertical}.Layout(gtx,
-								layout.Rigid(a.txt("键盘快捷键", 13, a.ui.Text, 600).Layout),
+								layout.Rigid(a.txt("键盘快捷键", unit.Sp(15), a.ui.Text, 600).Layout),
 								layout.Rigid(func(gtx C) D {
-									return layout.Inset{Top: unit.Dp(2)}.Layout(gtx,
-										a.txt("所有操作都可以从命令面板（F1）运行；keybindings 可在 settings.json 覆盖", 10, a.ui.TextFaint, 400).Layout)
+									return layout.Inset{Top: unit.Dp(3)}.Layout(gtx,
+										a.txt("所有操作都可以从命令面板（F1）运行；keybindings 可在 settings.json 覆盖", textTiny, a.ui.TextFaint, 400).Layout)
 								}),
 							)
 						}),
 						layout.Flexed(1, flexFill),
 						layout.Rigid(func(gtx C) D {
-							return a.iconButton(gtx, &a.clkKeysClose, "×", 14, a.ui.TextFaint, func() {
+							return a.iconButton(gtx, &a.clkKeysClose, "×", 16, a.ui.TextFaint, func() {
 								a.showKeys = false
 								if a.keyCaptureID != "" {
 									a.keyCaptureID = ""
@@ -1024,47 +1158,63 @@ func (a *App) keysOverlay(gtx C) D {
 			}),
 			layout.Rigid(func(gtx C) D { return a.hline(gtx, a.ui.LineSoft) }),
 			layout.Flexed(1, func(gtx C) D {
-				children := make([]layout.Widget, 0, 48)
+				children := make([]layout.Widget, 0, 64)
 				for _, group := range groups {
 					group := group
 					children = append(children, func(gtx C) D {
-						return layout.Inset{Left: unit.Dp(20), Right: unit.Dp(20), Top: unit.Dp(12), Bottom: unit.Dp(3)}.Layout(gtx,
-							a.txt(group.Title, 10, a.ui.Accent, 600).Layout)
+						return layout.Inset{Left: unit.Dp(22), Right: unit.Dp(22), Top: unit.Dp(14), Bottom: unit.Dp(5)}.Layout(gtx, func(gtx C) D {
+							return layout.Flex{Axis: layout.Horizontal, Alignment: layout.Middle}.Layout(gtx,
+								layout.Rigid(func(gtx C) D {
+									tw, th := gtx.Dp(unit.Dp(3)), gtx.Dp(unit.Dp(11))
+									gtx.Constraints = layout.Exact(image.Pt(tw, th))
+									fillRRect(gtx, image.Rect(0, 0, tw, th), a.ui.Accent, float32(tw)/2)
+									return D{Size: image.Pt(tw, th)}
+								}),
+								layout.Rigid(func(gtx C) D { return D{Size: image.Pt(gtx.Dp(8), 0)} }),
+								layout.Rigid(func(gtx C) D { return a.txt(group.Title, textTiny, a.ui.TextDim, 600).Layout(gtx) }),
+							)
+						})
 					})
 					for _, r := range group.Rows {
 						row := r
 						children = append(children, func(gtx C) D {
-							sz := image.Pt(gtx.Constraints.Max.X, gtx.Dp(unit.Dp(31)))
-							gtx.Constraints = layout.Exact(sz)
-							draw := func(gtx C) D {
+							hh := gtx.Dp(unit.Dp(34))
+							draw := func(gtx C, hovered bool) D {
+								sz := image.Pt(gtx.Constraints.Max.X, hh)
+								gtx.Constraints = layout.Exact(sz)
+								if hovered {
+									fillRRect(gtx, image.Rect(8, 1, sz.X-8, sz.Y-1), a.ui.Hover, float32(gtx.Dp(unit.Dp(8))))
+								}
 								keyText := row.Keys
 								keyCol := a.ui.TextFaint
-								if row.ID != "" && a.keyCaptureID == row.ID {
+								capturing := row.ID != "" && a.keyCaptureID == row.ID
+								if capturing {
 									keyText = "按下新的快捷键…"
 									keyCol = a.ui.Accent
 								}
-								return layout.Flex{Axis: layout.Horizontal, Alignment: layout.Middle}.Layout(gtx,
-									layout.Rigid(func(gtx C) D {
-										return layout.Inset{Left: unit.Dp(20)}.Layout(gtx, a.txt(row.Label, 12, a.ui.TextDim, 400).Layout)
-									}),
-									layout.Flexed(1, flexFill),
-									layout.Rigid(func(gtx C) D {
-										return layout.Inset{Right: unit.Dp(20)}.Layout(gtx, a.txt(keyText, 11, keyCol, 500).Layout)
-									}),
-								)
+								return layout.Inset{Left: unit.Dp(22), Right: unit.Dp(22)}.Layout(gtx, func(gtx C) D {
+									gtx.Constraints.Min.Y = hh
+									return layout.Flex{Axis: layout.Horizontal, Alignment: layout.Middle}.Layout(gtx,
+										layout.Rigid(func(gtx C) D { return a.txt(row.Label, unit.Sp(12.5), a.ui.TextDim, 400).Layout(gtx) }),
+										layout.Flexed(1, flexFill),
+										layout.Rigid(func(gtx C) D {
+											if capturing || keyText == "" || keyText == "未绑定" {
+												return a.txt(keyText, textTiny, keyCol, 500).Layout(gtx)
+											}
+											return a.keycap(gtx, keyText)
+										}),
+									)
+								})
 							}
 							if row.ID == "" {
-								return draw(gtx)
+								return draw(gtx, false)
 							}
 							clk := a.overlayAction("keybind." + row.ID)
 							return clickable(gtx, clk, pointer.CursorPointer, func(gtx C) D {
 								if clickedState(clk) {
 									a.startKeyCapture(row.ID)
 								}
-								if clk.Hovered() {
-									fillMax(gtx, withAlpha(a.ui.Accent, 16))
-								}
-								return draw(gtx)
+								return draw(gtx, clk.Hovered())
 							})
 						})
 					}
@@ -1072,12 +1222,23 @@ func (a *App) keysOverlay(gtx C) D {
 				children = append(children, func(gtx C) D {
 					return D{Size: image.Pt(gtx.Constraints.Max.X, gtx.Dp(unit.Dp(12)))}
 				})
-				return a.layoutListWithScrollbar(gtx, &a.keysList, children, gtx.Dp(unit.Dp(32)))
+				return a.layoutListWithScrollbar(gtx, &a.keysList, children, gtx.Dp(unit.Dp(34)))
 			}),
 			layout.Rigid(func(gtx C) D { return a.hline(gtx, a.ui.LineSoft) }),
 			layout.Rigid(func(gtx C) D {
-				return layout.Inset{Left: unit.Dp(20), Right: unit.Dp(20), Top: unit.Dp(5), Bottom: unit.Dp(5)}.Layout(gtx,
-					a.txt("点击行重新绑定 · Backspace 解绑 · Esc 取消", 9.5, a.ui.TextFaint, 400).Layout)
+				return layout.Inset{Left: unit.Dp(22), Right: unit.Dp(22), Top: unit.Dp(9), Bottom: unit.Dp(9)}.Layout(gtx, func(gtx C) D {
+					return layout.Flex{Axis: layout.Horizontal, Alignment: layout.Middle}.Layout(gtx,
+						layout.Rigid(a.txt("点击行重新绑定", textTiny, a.ui.TextFaint, 400).Layout),
+						layout.Rigid(func(gtx C) D { return D{Size: image.Pt(gtx.Dp(10), 0)} }),
+						layout.Rigid(func(gtx C) D { return a.keycap(gtx, "Backspace") }),
+						layout.Rigid(func(gtx C) D { return D{Size: image.Pt(gtx.Dp(6), 0)} }),
+						layout.Rigid(a.txt("解绑", textTiny, a.ui.TextFaint, 400).Layout),
+						layout.Rigid(func(gtx C) D { return D{Size: image.Pt(gtx.Dp(10), 0)} }),
+						layout.Rigid(func(gtx C) D { return a.keycap(gtx, "Esc") }),
+						layout.Rigid(func(gtx C) D { return D{Size: image.Pt(gtx.Dp(6), 0)} }),
+						layout.Rigid(a.txt("取消", textTiny, a.ui.TextFaint, 400).Layout),
+					)
+				})
 			}),
 		)
 	}
@@ -1087,143 +1248,196 @@ func (a *App) keysOverlay(gtx C) D {
 // --- workspace menu -------------------------------------------------------
 
 func (a *App) workspaceOverlay(gtx C) D {
-	w, h := gtx.Dp(unit.Dp(340)), gtx.Dp(unit.Dp(380))
-	x, y := gtx.Dp(unit.Dp(12)), gtx.Dp(unit.Dp(60))
+	w, h := gtx.Dp(unit.Dp(364)), gtx.Dp(unit.Dp(396))
+	x, y := gtx.Dp(unit.Dp(12)), gtx.Dp(headerHeight)+gtx.Dp(unit.Dp(4))
+	primaryButton := func(gtx C, id, label string, fn func()) D {
+		clk := a.overlayAction(id)
+		return clickable(gtx, clk, pointer.CursorPointer, func(gtx C) D {
+			if clickedState(clk) {
+				fn()
+			}
+			hh := gtx.Dp(unit.Dp(34))
+			measure := gtx
+			measure.Constraints.Min = image.Point{}
+			macro := op.Record(gtx.Ops)
+			dims := layout.Inset{Left: unit.Dp(15), Right: unit.Dp(15)}.Layout(measure, func(gtx C) D {
+				gtx.Constraints.Min.Y = hh
+				return layout.Flex{Axis: layout.Horizontal, Alignment: layout.Middle}.Layout(gtx,
+					layout.Rigid(a.txt(label, textSmall, a.ui.OnAccent, 600).Layout),
+				)
+			})
+			call := macro.Stop()
+			sz := image.Pt(dims.Size.X, hh)
+			gtx.Constraints = layout.Exact(sz)
+			from, to := a.ui.GradFrom, a.ui.GradTo
+			if clk.Hovered() {
+				from, to = a.ui.GradHoverFrom, a.ui.GradHoverTo
+			}
+			fillGradientRRect(gtx, image.Rect(0, 0, sz.X, sz.Y), float32(gtx.Dp(unit.Dp(10))), from, to, true)
+			off := op.Offset(image.Pt(0, (sz.Y-dims.Size.Y)/2)).Push(gtx.Ops)
+			call.Add(gtx.Ops)
+			off.Pop()
+			return D{Size: sz}
+		})
+	}
+	smallButton := func(gtx C, id, label string, fn func()) D {
+		clk := a.overlayAction(id)
+		return clickable(gtx, clk, pointer.CursorPointer, func(gtx C) D {
+			if clickedState(clk) {
+				fn()
+			}
+			hh := gtx.Dp(unit.Dp(30))
+			measure := gtx
+			measure.Constraints.Min = image.Point{}
+			macro := op.Record(gtx.Ops)
+			dims := layout.Inset{Left: unit.Dp(11), Right: unit.Dp(11)}.Layout(measure, func(gtx C) D {
+				gtx.Constraints.Min.Y = hh
+				return layout.Flex{Axis: layout.Horizontal, Alignment: layout.Middle}.Layout(gtx,
+					layout.Rigid(a.txt(label, textTiny, a.ui.TextDim, 500).Layout),
+				)
+			})
+			call := macro.Stop()
+			sz := image.Pt(dims.Size.X, hh)
+			gtx.Constraints = layout.Exact(sz)
+			radius := float32(gtx.Dp(unit.Dp(9)))
+			bg, border := a.ui.Surface2, a.ui.LineSoft
+			if clk.Hovered() {
+				bg, border = a.ui.Surface3, a.ui.Line
+			}
+			fillRRect(gtx, image.Rect(0, 0, sz.X, sz.Y), bg, radius)
+			strokeRRect(gtx, image.Rect(0, 0, sz.X, sz.Y), border, radius)
+			off := op.Offset(image.Pt(0, (sz.Y-dims.Size.Y)/2)).Push(gtx.Ops)
+			call.Add(gtx.Ops)
+			off.Pop()
+			return D{Size: sz}
+		})
+	}
 	content := func(gtx C) D {
 		gtx.Constraints.Min = image.Pt(w, h)
 		return layout.Flex{Axis: layout.Vertical}.Layout(gtx,
 			layout.Rigid(func(gtx C) D {
-				return layout.Inset{Left: unit.Dp(14), Right: unit.Dp(10), Top: unit.Dp(8), Bottom: unit.Dp(4)}.Layout(gtx, func(gtx C) D {
+				return layout.Inset{Left: unit.Dp(18), Right: unit.Dp(12), Top: unit.Dp(14), Bottom: unit.Dp(10)}.Layout(gtx, func(gtx C) D {
 					return layout.Flex{Axis: layout.Horizontal, Alignment: layout.Middle}.Layout(gtx,
-						layout.Rigid(a.txt("工作区", 12, a.ui.TextDim, 600).Layout),
+						layout.Rigid(a.txt("工作区", unit.Sp(15), a.ui.Text, 600).Layout),
 						layout.Flexed(1, flexFill),
 						layout.Rigid(func(gtx C) D {
-							return a.iconButton(gtx, &a.clkWorkspaceClose, "×", 14, a.ui.TextFaint, func() { a.showWorkspace = false })
+							return a.iconButton(gtx, &a.clkWorkspaceClose, "×", 16, a.ui.TextFaint, func() { a.showWorkspace = false })
 						}),
 					)
 				})
 			}),
 			layout.Rigid(func(gtx C) D {
-				return layout.Inset{Left: unit.Dp(14), Right: unit.Dp(14), Bottom: unit.Dp(8)}.Layout(gtx, func(gtx C) D {
+				return layout.Inset{Left: unit.Dp(18), Right: unit.Dp(18), Bottom: unit.Dp(12)}.Layout(gtx, func(gtx C) D {
 					return layout.Flex{Axis: layout.Horizontal, Alignment: layout.Middle}.Layout(gtx,
 						layout.Rigid(func(gtx C) D {
-							return fixedSize(gtx, 7, 7, func(gtx C) D {
-								paint.FillShape(gtx.Ops, a.ui.Accent, clip.Ellipse{Max: image.Pt(gtx.Dp(7), gtx.Dp(7))}.Op(gtx.Ops))
-								return D{Size: image.Pt(gtx.Dp(7), gtx.Dp(7))}
-							})
+							d := gtx.Dp(unit.Dp(28))
+							gtx.Constraints = layout.Exact(image.Pt(d, d))
+							fillRRect(gtx, image.Rect(0, 0, d, d), a.ui.AccentSoft, float32(gtx.Dp(unit.Dp(8))))
+							ic := gtx.Dp(unit.Dp(15))
+							off := op.Offset(image.Pt((d-ic)/2, (d-ic)/2)).Push(gtx.Ops)
+							a.drawIcon(gtx, icoFolderOpen, image.Pt(ic, ic), a.ui.Accent)
+							off.Pop()
+							return D{Size: image.Pt(d, d)}
 						}),
-						layout.Rigid(func(gtx C) D { return D{Size: image.Pt(gtx.Dp(8), 0)} }),
+						layout.Rigid(func(gtx C) D { return D{Size: image.Pt(gtx.Dp(10), 0)} }),
 						layout.Flexed(1, func(gtx C) D {
 							path := a.root
 							if path == "" {
 								path = "未打开工作区"
 							}
-							return a.txt(path, 11, a.ui.TextDim, 400).Layout(gtx)
+							return a.txt(path, textSmall, a.ui.TextDim, 500).Layout(gtx)
 						}),
 					)
 				})
 			}),
 			layout.Rigid(func(gtx C) D { return a.hline(gtx, a.ui.LineSoft) }),
 			layout.Rigid(func(gtx C) D {
-				return layout.Inset{Left: unit.Dp(12), Right: unit.Dp(12), Top: unit.Dp(10), Bottom: unit.Dp(6)}.Layout(gtx, func(gtx C) D {
+				return layout.Inset{Left: unit.Dp(14), Right: unit.Dp(14), Top: unit.Dp(12), Bottom: unit.Dp(8)}.Layout(gtx, func(gtx C) D {
 					return layout.Flex{Axis: layout.Horizontal, Alignment: layout.Middle}.Layout(gtx,
 						layout.Flexed(1, func(gtx C) D {
-							return a.textField(gtx, &a.wsInput, "输入文件夹路径…", 30, 7)
+							return a.textField(gtx, &a.wsInput, "输入文件夹路径…", 34, 10)
 						}),
-						layout.Rigid(func(gtx C) D { return D{Size: image.Pt(gtx.Dp(6), 0)} }),
+						layout.Rigid(func(gtx C) D { return D{Size: image.Pt(gtx.Dp(8), 0)} }),
 						layout.Rigid(func(gtx C) D {
-							clk := a.overlayAction("ws.openPath")
-							return clickable(gtx, clk, pointer.CursorPointer, func(gtx C) D {
-								sz := image.Pt(gtx.Dp(unit.Dp(52)), gtx.Dp(unit.Dp(30)))
-								gtx.Constraints = layout.Exact(sz)
-								fillRRect(gtx, image.Rect(0, 0, sz.X, sz.Y), a.ui.AccentSoft, float32(gtx.Dp(unit.Dp(7))))
-								d := layout.Center.Layout(gtx, a.txt("打开", 11.5, a.ui.Accent, 500).Layout)
-								if clickedState(clk) {
-									a.openWorkspace(a.wsInput.Text())
-									a.wsInput.SetText("")
-								}
-								return d
+							return primaryButton(gtx, "ws.openPath", "打开", func() {
+								a.openWorkspace(a.wsInput.Text())
+								a.wsInput.SetText("")
 							})
 						}),
 					)
 				})
 			}),
 			layout.Rigid(func(gtx C) D {
-				return layout.Inset{Left: unit.Dp(14), Right: unit.Dp(14), Bottom: unit.Dp(8)}.Layout(gtx, func(gtx C) D {
-					smallButton := func(id, label string, fn func()) layout.Widget {
-						return func(gtx C) D {
-							clk := a.overlayAction(id)
-							return clickable(gtx, clk, pointer.CursorPointer, func(gtx C) D {
-								if clickedState(clk) {
-									fn()
-								}
-								l := a.txtRaw(label, 11, a.ui.TextDim, 400)
-								record := op.Record(gtx.Ops)
-								dims := l.Layout(gtx)
-								call := record.Stop()
-								pad := gtx.Dp(unit.Dp(10))
-								sz := image.Pt(dims.Size.X+pad*2, gtx.Dp(unit.Dp(26)))
-								gtx.Constraints = layout.Exact(sz)
-								fillRRect(gtx, image.Rect(0, 0, sz.X, sz.Y), a.ui.Surface3, float32(gtx.Dp(unit.Dp(7))))
-								off := op.Offset(image.Pt(pad, (sz.Y-dims.Size.Y)/2)).Push(gtx.Ops)
-								call.Add(gtx.Ops)
-								off.Pop()
-								return D{Size: sz}
-							})
-						}
-					}
+				return layout.Inset{Left: unit.Dp(14), Right: unit.Dp(14), Bottom: unit.Dp(10)}.Layout(gtx, func(gtx C) D {
 					children := []layout.FlexChild{
-						layout.Rigid(smallButton("ws.browse", "浏览文件夹…", a.pickFolderAsync)),
+						layout.Rigid(func(gtx C) D { return smallButton(gtx, "ws.browse", "浏览文件夹…", a.pickFolderAsync) }),
 					}
 					if a.root != "" {
 						children = append(children,
-							layout.Rigid(func(gtx C) D { return D{Size: image.Pt(gtx.Dp(8), 0)} }),
 							layout.Flexed(1, flexFill),
-							layout.Rigid(smallButton("ws.close", "关闭当前工作区", a.closeWorkspace)),
+							layout.Rigid(func(gtx C) D { return smallButton(gtx, "ws.close", "关闭当前工作区", a.closeWorkspace) }),
 						)
 					}
 					return layout.Flex{Axis: layout.Horizontal, Alignment: layout.Middle}.Layout(gtx, children...)
 				})
 			}),
+			layout.Rigid(func(gtx C) D { return a.hline(gtx, a.ui.LineSoft) }),
 			layout.Rigid(func(gtx C) D {
-				return layout.Inset{Left: unit.Dp(14), Top: unit.Dp(8), Bottom: unit.Dp(4)}.Layout(gtx,
-					a.txt("最近工作区", 10.5, a.ui.TextFaint, 600).Layout)
+				return layout.Inset{Left: unit.Dp(18), Top: unit.Dp(10), Bottom: unit.Dp(4)}.Layout(gtx,
+					a.txt("最近工作区", textTiny, a.ui.TextFaint, 600).Layout)
 			}),
 			layout.Flexed(1, func(gtx C) D {
 				recents := a.recentWorkspaces(12)
 				if len(recents) == 0 {
-					return layout.Inset{Left: unit.Dp(14), Top: unit.Dp(4)}.Layout(gtx,
-						a.txt("暂无最近工作区", 11.5, a.ui.TextFaint, 400).Layout)
+					return layout.Inset{Left: unit.Dp(18), Top: unit.Dp(4)}.Layout(gtx,
+						a.txt("暂无最近工作区", textSmall, a.ui.TextFaint, 400).Layout)
 				}
-				return a.recentsList.Layout(gtx, len(recents), func(gtx C, i int) D {
-					path := recents[i]
-					clk := a.ensurePalClick(2500 + i)
-					return clickable(gtx, clk, pointer.CursorPointer, func(gtx C) D {
-						bg := color.NRGBA{}
-						if clk.Hovered() {
-							bg = a.ui.Surface3
-						}
-						sz := image.Pt(gtx.Constraints.Max.X, gtx.Dp(unit.Dp(30)))
-						gtx.Constraints = layout.Exact(sz)
-						fillRRect(gtx, image.Rect(6, 1, sz.X-6, sz.Y-1), bg, float32(gtx.Dp(unit.Dp(6))))
-						d := layout.Inset{Left: unit.Dp(12), Right: unit.Dp(12)}.Layout(gtx, func(gtx C) D {
-							gtx.Constraints.Min.Y = sz.Y
-							return layout.Flex{Axis: layout.Horizontal, Alignment: layout.Middle}.Layout(gtx,
-								layout.Flexed(1, func(gtx C) D { return a.txt(filepathBase(path), 11.5, a.ui.TextDim, 400).Layout(gtx) }),
-								layout.Rigid(a.txt(filepath.Dir(path), 10, a.ui.TextFaint, 400).Layout),
-							)
+				return layout.Inset{Left: unit.Dp(8), Right: unit.Dp(8)}.Layout(gtx, func(gtx C) D {
+					return a.recentsList.Layout(gtx, len(recents), func(gtx C, i int) D {
+						path := recents[i]
+						clk := a.ensurePalClick(2500 + i)
+						return clickable(gtx, clk, pointer.CursorPointer, func(gtx C) D {
+							sz := image.Pt(gtx.Constraints.Max.X, gtx.Dp(unit.Dp(36)))
+							gtx.Constraints = layout.Exact(sz)
+							if clk.Hovered() {
+								fillRRect(gtx, image.Rect(0, 1, sz.X, sz.Y-1), a.ui.Hover, float32(gtx.Dp(unit.Dp(9))))
+							}
+							d := layout.Inset{Left: unit.Dp(10), Right: unit.Dp(10)}.Layout(gtx, func(gtx C) D {
+								gtx.Constraints.Min.Y = sz.Y
+								return layout.Flex{Axis: layout.Horizontal, Alignment: layout.Middle}.Layout(gtx,
+									layout.Rigid(func(gtx C) D {
+										ic := gtx.Dp(unit.Dp(14))
+										gtx.Constraints = layout.Exact(image.Pt(ic, ic))
+										a.drawIcon(gtx, icoFolder, image.Pt(ic, ic), a.ui.TextFaint)
+										return D{Size: image.Pt(ic, ic)}
+									}),
+									layout.Rigid(func(gtx C) D { return D{Size: image.Pt(gtx.Dp(8), 0)} }),
+									layout.Rigid(func(gtx C) D {
+										return a.txt(filepathBase(path), textSmall, a.ui.Text, 500).Layout(gtx)
+									}),
+									layout.Rigid(func(gtx C) D { return D{Size: image.Pt(gtx.Dp(8), 0)} }),
+									layout.Flexed(1, func(gtx C) D {
+										return a.txt(filepath.Dir(path), textTiny, a.ui.TextFaint, 400).Layout(gtx)
+									}),
+								)
+							})
+							if clickedState(clk) {
+								a.post(func() { a.openWorkspace(path) })
+							}
+							return d
 						})
-						if clickedState(clk) {
-							a.post(func() { a.openWorkspace(path) })
-						}
-						return d
 					})
 				})
 			}),
 			layout.Rigid(func(gtx C) D { return a.hline(gtx, a.ui.LineSoft) }),
 			layout.Rigid(func(gtx C) D {
-				return layout.Inset{Left: unit.Dp(14), Top: unit.Dp(5), Bottom: unit.Dp(5)}.Layout(gtx,
-					a.txt("输入路径回车打开 · Esc 关闭", 10.5, a.ui.TextFaint, 400).Layout)
+				return layout.Inset{Left: unit.Dp(18), Right: unit.Dp(18), Top: unit.Dp(8), Bottom: unit.Dp(8)}.Layout(gtx, func(gtx C) D {
+					return layout.Flex{Axis: layout.Horizontal, Alignment: layout.Middle}.Layout(gtx,
+						layout.Rigid(a.keyHint(gtx, "Enter", "打开路径")),
+						layout.Rigid(func(gtx C) D { return D{Size: image.Pt(gtx.Dp(12), 0)} }),
+						layout.Rigid(a.keyHint(gtx, "Esc", "关闭")),
+					)
+				})
 			}),
 		)
 	}
@@ -1240,51 +1454,60 @@ func drawerTabs() []string {
 
 func (a *App) drawerContent(gtx C) D {
 	tabs := drawerTabs()
-	return layout.Flex{Axis: layout.Vertical}.Layout(gtx,
-		layout.Rigid(func(gtx C) D {
-			return layout.Inset{Left: unit.Dp(12), Right: unit.Dp(6)}.Layout(gtx, func(gtx C) D {
-				return layout.Flex{Axis: layout.Horizontal, Alignment: layout.Middle}.Layout(gtx,
-					func() []layout.FlexChild {
-						out := make([]layout.FlexChild, 0, len(tabs)*3)
-						for i, label := range tabs {
-							idx := i
-							if i > 0 {
-								out = append(out, layout.Rigid(func(gtx C) D { return D{Size: image.Pt(gtx.Dp(4), 0)} }))
+	body := func(gtx C) D {
+		return layout.Flex{Axis: layout.Vertical}.Layout(gtx,
+			layout.Rigid(func(gtx C) D {
+				return layout.Inset{Left: unit.Dp(10), Right: unit.Dp(8), Top: unit.Dp(5), Bottom: unit.Dp(4)}.Layout(gtx, func(gtx C) D {
+					return layout.Flex{Axis: layout.Horizontal, Alignment: layout.Middle}.Layout(gtx,
+						func() []layout.FlexChild {
+							out := make([]layout.FlexChild, 0, len(tabs)*3)
+							for i, label := range tabs {
+								idx := i
+								if i > 0 {
+									out = append(out, layout.Rigid(func(gtx C) D { return D{Size: image.Pt(gtx.Dp(2), 0)} }))
+								}
+								out = append(out, layout.Rigid(func(gtx C) D {
+									return a.drawerTabButton(gtx, idx, label)
+								}))
 							}
+							out = append(out, layout.Flexed(1, flexFill))
 							out = append(out, layout.Rigid(func(gtx C) D {
-								return a.drawerTabButton(gtx, idx, label)
+								clk := a.overlayAction("drawer.close")
+								return clickable(gtx, clk, pointer.CursorPointer, func(gtx C) D {
+									if clickedState(clk) {
+										a.showDrawer = false
+										a.clearGitInline()
+									}
+									sz := image.Pt(gtx.Dp(unit.Dp(28)), gtx.Dp(unit.Dp(28)))
+									gtx.Constraints = layout.Exact(sz)
+									if clk.Hovered() {
+										fillRRect(gtx, image.Rect(0, 0, sz.X, sz.Y), a.ui.Surface2, float32(gtx.Dp(unit.Dp(8))))
+									}
+									col := a.ui.TextFaint
+									if clk.Hovered() {
+										col = a.ui.Text
+									}
+									d := gtx.Dp(unit.Dp(14))
+									off := op.Offset(image.Pt((sz.X-d)/2, (sz.Y-d)/2)).Push(gtx.Ops)
+									a.drawIcon(gtx, icoX, image.Pt(d, d), col)
+									off.Pop()
+									return D{Size: sz}
+								})
 							}))
-						}
-						out = append(out, layout.Flexed(1, flexFill))
-						out = append(out, layout.Rigid(func(gtx C) D {
-							clk := a.overlayAction("drawer.close")
-							return clickable(gtx, clk, pointer.CursorPointer, func(gtx C) D {
-								if clickedState(clk) {
-									a.showDrawer = false
-								}
-								sz := gtx.Dp(unit.Dp(32))
-								gtx.Constraints = layout.Exact(image.Pt(sz, sz))
-								if clk.Hovered() {
-									fillRRect(gtx, image.Rect(0, 0, sz, sz), a.ui.Surface3, float32(gtx.Dp(unit.Dp(7))))
-								}
-								cx, cy, arm := float32(sz)/2, float32(sz)/2, float32(gtx.Dp(unit.Dp(5)))
-								var p clip.Path
-								p.Begin(gtx.Ops)
-								p.MoveTo(f32.Pt(cx-arm, cy-arm))
-								p.LineTo(f32.Pt(cx+arm, cy+arm))
-								p.MoveTo(f32.Pt(cx+arm, cy-arm))
-								p.LineTo(f32.Pt(cx-arm, cy+arm))
-								paint.FillShape(gtx.Ops, a.ui.TextFaint, clip.Stroke{Path: p.End(), Width: 1.4}.Op())
-								return D{Size: image.Pt(sz, sz)}
-							})
-						}))
-						return out
-					}()...,
-				)
-			})
-		}),
-		layout.Rigid(func(gtx C) D { return a.hline(gtx, a.ui.LineSoft) }),
-		layout.Flexed(1, func(gtx C) D { return a.drawerBody(gtx) }),
+							return out
+						}()...,
+					)
+				})
+			}),
+			layout.Flexed(1, func(gtx C) D { return a.drawerBody(gtx) }),
+		)
+	}
+	// The terminal tab context menu is drawn above the whole drawer so it can
+	// overlap the terminal body instead of being clipped by the tab strip.
+	return layout.Stack{Alignment: layout.NW}.Layout(gtx,
+		layout.Stacked(body),
+		layout.Stacked(func(gtx C) D { return a.terminalTabMenuLayer(gtx) }),
+		layout.Stacked(func(gtx C) D { return a.terminalShellMenuLayer(gtx) }),
 	)
 }
 
@@ -1295,16 +1518,16 @@ func (a *App) drawerTabButton(gtx C, idx int, label string) D {
 		if clickedState(clk) {
 			a.drawerTab = idx
 			if idx == 1 {
-				a.gitHistoryMode = false
+				a.gitView = gitViewChanges
 				a.gitRequestRefresh()
 			}
 		}
 		col := a.ui.TextFaint
 		if active {
+			col = a.ui.Accent
+		} else if clk.Hovered() {
 			col = a.ui.Text
 		}
-		// Width follows the label (plus the problem-count badge on the first
-		// tab) so the visual content and the clickable area always match.
 		badge, badgeCol := "", color.NRGBA{}
 		if idx == 0 {
 			if errs, warns := a.problemCounts(); errs > 0 {
@@ -1313,28 +1536,42 @@ func (a *App) drawerTabButton(gtx C, idx int, label string) D {
 				badge, badgeCol = itoa(warns), a.ui.Warn
 			}
 		}
-		content := func(gtx C) D {
+		hh := gtx.Dp(unit.Dp(28))
+		measure := gtx
+		measure.Constraints.Min = image.Point{}
+		macro := op.Record(gtx.Ops)
+		dims := layout.Inset{Left: unit.Dp(11), Right: unit.Dp(11)}.Layout(measure, func(gtx C) D {
+			gtx.Constraints.Min.Y = hh
+			gtx.Constraints.Max.Y = hh
 			return layout.Flex{Axis: layout.Horizontal, Alignment: layout.Middle}.Layout(gtx,
-				layout.Rigid(a.txt(label, 12, col, 500).Layout),
+				layout.Rigid(func(gtx C) D {
+					weight := font.Weight(400)
+					if active {
+						weight = 600
+					}
+					return a.txt(label, textSmall, col, weight).Layout(gtx)
+				}),
 				layout.Rigid(func(gtx C) D {
 					if badge == "" {
 						return D{}
 					}
-					return layout.Inset{Left: unit.Dp(6)}.Layout(gtx, a.txt(badge, 9.5, badgeCol, 600).Layout)
+					return layout.Inset{Left: unit.Dp(6)}.Layout(gtx, func(gtx C) D {
+						return a.countPill(gtx, badge, badgeCol, mixOpaque(a.ui.Surface, badgeCol, 0.16))
+					})
 				}),
 			)
-		}
-		record := op.Record(gtx.Ops)
-		labelDims := content(gtx)
-		call := record.Stop()
-		pad := gtx.Dp(unit.Dp(14))
-		sz := image.Pt(labelDims.Size.X+pad*2, gtx.Dp(unit.Dp(36)))
+		})
+		call := macro.Stop()
+		sz := image.Pt(dims.Size.X, hh)
 		gtx.Constraints = layout.Exact(sz)
+		radius := float32(sz.Y) / 2
 		if active {
-			lineW := labelDims.Size.X
-			paint.FillShape(gtx.Ops, a.ui.Accent, clip.Rect{Min: image.Pt((sz.X-lineW)/2, sz.Y-2), Max: image.Pt((sz.X+lineW)/2, sz.Y)}.Op())
+			fillRRect(gtx, image.Rect(0, 0, sz.X, sz.Y), a.ui.AccentSoft, radius)
+			strokeRRect(gtx, image.Rect(0, 0, sz.X, sz.Y), a.ui.AccentLine, radius)
+		} else if clk.Hovered() {
+			fillRRect(gtx, image.Rect(0, 0, sz.X, sz.Y), a.ui.Hover, radius)
 		}
-		off := op.Offset(image.Pt(pad, (sz.Y-labelDims.Size.Y)/2-textOpticalShift(gtx, 12))).Push(gtx.Ops)
+		off := op.Offset(image.Pt(0, (sz.Y-dims.Size.Y)/2)).Push(gtx.Ops)
 		call.Add(gtx.Ops)
 		off.Pop()
 		return D{Size: sz}
@@ -1394,9 +1631,6 @@ func (a *App) drawerBody(gtx C) D {
 			})
 		})
 	case 1:
-		if a.gitHistoryMode {
-			return a.gitHistoryPanel(gtx)
-		}
 		return a.gitOverlayView(gtx)
 	case 3:
 		return a.debugOverlayView(gtx)
@@ -1409,13 +1643,8 @@ func (a *App) drawerBody(gtx C) D {
 					return layout.Inset{Left: unit.Dp(8), Right: unit.Dp(8)}.Layout(gtx, a.terminalTabsBar)
 				}),
 				layout.Flexed(1, func(gtx C) D {
-					w := gtx.Constraints.Max.X
-					h := gtx.Constraints.Max.Y
-					// Ask the pane for its cell metrics so the PTY width matches the
-					// rendered monospace advance instead of a hard-coded /8 guess.
-					cols := a.terminalPane.CellCols(gtx, a, max(1, w-gtx.Dp(unit.Dp(32))))
-					rows := a.terminalPane.CellRows(gtx, max(1, h-gtx.Dp(unit.Dp(48))))
-					a.terminalPane.SetSize(cols, rows)
+					// The pane sizes its VT grid and ConPTY from the exact area
+					// it gets, so the rendered cells and the PTY stay in sync.
 					return a.terminalPane.Layout(gtx, a)
 				}),
 			)
@@ -1425,10 +1654,6 @@ func (a *App) drawerBody(gtx C) D {
 }
 
 // --- tiny list wrappers ---------------------------------------------------
-
-func layoutList(gtx C, list *layout.List, children []layout.Widget) D {
-	return list.Layout(gtx, len(children), func(gtx C, i int) D { return children[i](gtx) })
-}
 
 func materialList(gtx C, list *layout.List, children []layout.Widget) D {
 	return list.Layout(gtx, len(children), func(gtx C, i int) D { return children[i](gtx) })
@@ -1480,17 +1705,30 @@ func (a *App) settingsSwitch(id string, value *bool, after func()) layout.Widget
 		clk := a.overlayAction("setting." + id)
 		return clickable(gtx, clk, pointer.CursorPointer, func(gtx C) D {
 			label := "已关闭"
-			bg := a.ui.Surface3
+			bg := a.ui.Surface2
+			border := color.NRGBA{}
 			col := a.ui.TextDim
 			if *value {
 				label = "已开启"
 				bg = a.ui.AccentSoft
+				border = a.ui.AccentLine
 				col = a.ui.Accent
+			} else if clk.Hovered() {
+				bg = a.ui.Surface3
+				col = a.ui.Text
 			}
-			sz := image.Pt(gtx.Dp(unit.Dp(64)), gtx.Dp(unit.Dp(26)))
+			sz := image.Pt(gtx.Dp(unit.Dp(68)), gtx.Dp(unit.Dp(28)))
 			gtx.Constraints = layout.Exact(sz)
-			fillRRect(gtx, image.Rect(0, 0, sz.X, sz.Y), bg, float32(gtx.Dp(unit.Dp(7))))
-			layout.Center.Layout(gtx, a.txtRaw(label, 11.5, col, 500).Layout)
+			radius := float32(gtx.Dp(unit.Dp(8)))
+			fillRRect(gtx, image.Rect(0, 0, sz.X, sz.Y), bg, radius)
+			if border.A != 0 {
+				strokeRRect(gtx, image.Rect(0, 0, sz.X, sz.Y), border, radius)
+			}
+			weight := font.Weight(500)
+			if *value {
+				weight = 600
+			}
+			layout.Center.Layout(gtx, a.txt(label, textSmall, col, weight).Layout)
 			if clickedState(clk) {
 				*value = !*value
 				a.persistSettings()
@@ -1507,103 +1745,95 @@ func (a *App) settingsSwitch(id string, value *bool, after func()) layout.Widget
 // one-line explanation and an optional action. Drawn icons avoid missing-glyph
 // tofu and look intentional next to the rest of the UI.
 func (a *App) emptyState(gtx C, kind, title, subtitle, action string, fn func()) D {
-	return layout.Center.Layout(gtx, func(gtx C) D {
-		w := min(gtx.Constraints.Max.X, gtx.Dp(unit.Dp(320)))
-		gtx.Constraints.Min.X = w
+	maxW := gtx.Constraints.Max.X
+	if maxW <= 0 {
+		return D{}
+	}
+	w := min(maxW, gtx.Dp(unit.Dp(320)))
+	build := func(gtx C) D {
+		gtx.Constraints.Min = image.Point{}
 		gtx.Constraints.Max.X = w
 		children := []layout.FlexChild{
-			layout.Rigid(func(gtx C) D { return a.emptyIcon(gtx, kind, unit.Dp(46)) }),
+			layout.Rigid(func(gtx C) D { return a.emptyIcon(gtx, kind, unit.Dp(52)) }),
 			layout.Rigid(func(gtx C) D {
-				return layout.Inset{Top: unit.Dp(10)}.Layout(gtx, a.txt(title, 12.5, a.ui.TextDim, 600).Layout)
+				return layout.Inset{Top: unit.Dp(12)}.Layout(gtx, a.txt(title, textBody, a.ui.Text, 600).Layout)
 			}),
 			layout.Rigid(func(gtx C) D {
 				if subtitle == "" {
 					return D{}
 				}
-				return layout.Inset{Top: unit.Dp(4)}.Layout(gtx, func(gtx C) D {
-					gtx.Constraints.Max.X = min(gtx.Constraints.Max.X, w-gtx.Dp(unit.Dp(24)))
-					return a.txt(subtitle, 10.5, a.ui.TextFaint, 400).Layout(gtx)
+				return layout.Inset{Top: unit.Dp(5)}.Layout(gtx, func(gtx C) D {
+					return a.txt(subtitle, textTiny, a.ui.TextFaint, 400).Layout(gtx)
 				})
 			}),
 		}
 		if action != "" && fn != nil {
 			children = append(children, layout.Rigid(func(gtx C) D {
-				return layout.Inset{Top: unit.Dp(10)}.Layout(gtx, func(gtx C) D {
+				return layout.Inset{Top: unit.Dp(12)}.Layout(gtx, func(gtx C) D {
 					return a.linkButton(gtx, "empty:"+title+":"+action, action, fn)
 				})
 			}))
 		}
 		return layout.Flex{Axis: layout.Vertical, Alignment: layout.Middle}.Layout(gtx, children...)
-	})
+	}
+	// Measure once and paint centred in the available box. layout.Center only
+	// centres inside the parent's Min width, which is zero in several panels;
+	// this explicit measurement keeps empty states centred everywhere.
+	macro := op.Record(gtx.Ops)
+	dims := build(gtx)
+	call := macro.Stop()
+	x := max(0, (gtx.Constraints.Max.X-dims.Size.X)/2)
+	y := max(0, (gtx.Constraints.Max.Y-dims.Size.Y)/2)
+	gtx.Constraints = layout.Exact(gtx.Constraints.Max)
+	off := op.Offset(image.Pt(x, y)).Push(gtx.Ops)
+	call.Add(gtx.Ops)
+	off.Pop()
+	return D{Size: gtx.Constraints.Max}
 }
 
 // emptyIcon draws a 46dp circular badge with a vector glyph.
 func (a *App) emptyIcon(gtx C, kind string, d unit.Dp) D {
 	size := gtx.Dp(d)
 	gtx.Constraints = layout.Exact(image.Pt(size, size))
-	cx, cy := float32(size)/2, float32(size)/2
-	s := float32(size)
-	fillEllipsePx(gtx, cx, cy, s/2, s/2, a.ui.Surface3)
-	col := withAlpha(a.ui.TextFaint, 230)
-	accent := a.ui.Accent
-	switch kind {
-	case "check":
-		var p clip.Path
-		p.Begin(gtx.Ops)
-		p.MoveTo(f32.Pt(cx-s*0.18, cy+s*0.01))
-		p.LineTo(f32.Pt(cx-s*0.05, cy+s*0.14))
-		p.LineTo(f32.Pt(cx+s*0.19, cy-s*0.13))
-		paint.FillShape(gtx.Ops, accent, clip.Stroke{Path: p.End(), Width: s * 0.055}.Op())
-	case "search":
-		// Lens: outer disc + inner cut-out + handle.
-		lx, ly := cx-s*0.08, cy-s*0.08
-		fillEllipsePx(gtx, lx, ly, s*0.20, s*0.20, col)
-		fillEllipsePx(gtx, lx, ly, s*0.14, s*0.14, a.ui.Surface3)
-		var p clip.Path
-		p.Begin(gtx.Ops)
-		p.MoveTo(f32.Pt(lx+s*0.16, ly+s*0.16))
-		p.LineTo(f32.Pt(cx+s*0.24, cy+s*0.24))
-		paint.FillShape(gtx.Ops, col, clip.Stroke{Path: p.End(), Width: s * 0.055}.Op())
-	case "folder":
-		fillRoundRectPx(gtx, cx-s*0.26, cy-s*0.17, s*0.52, s*0.34, s*0.05, col)
-		fillRoundRectPx(gtx, cx-s*0.26, cy-s*0.22, s*0.24, s*0.10, s*0.04, col)
-		fillRoundRectPx(gtx, cx-s*0.22, cy-s*0.12, s*0.44, s*0.25, s*0.03, a.ui.Surface3)
-		fillRoundRectPx(gtx, cx-s*0.22, cy-s*0.12, s*0.44, s*0.05, s*0.03, col)
-	case "dots":
+	rect := image.Rect(0, 0, size, size)
+	r := float32(size) / 2
+	fillRRect(gtx, rect, a.ui.AccentSoft, r)
+	strokeRRect(gtx, rect, a.ui.AccentLine, r)
+	if kind == "dots" {
 		phase := (gtx.Now.UnixMilli() / 320) % 3
 		for i := 0; i < 3; i++ {
-			r := s * 0.055
-			c := withAlpha(accent, 90)
+			pr := float32(size) * 0.055
+			c := withAlpha(a.ui.Accent, 90)
 			if int64(i) == phase {
-				c = accent
+				c = a.ui.Accent
 			}
-			fillEllipsePx(gtx, cx+(float32(i)-1)*s*0.13, cy, r, r, c)
+			fillEllipsePx(gtx, float32(size)/2+(float32(i)-1)*float32(size)*0.13, float32(size)/2, pr, pr, c)
 		}
 		gtx.Execute(op.InvalidateCmd{At: gtx.Now.Add(320 * time.Millisecond)})
-	case "git":
-		// Branch: trunk with two nodes and a curved branch to a third node.
-		lw := s * 0.045
-		var trunk clip.Path
-		trunk.Begin(gtx.Ops)
-		trunk.MoveTo(f32.Pt(cx-s*0.12, cy-s*0.20))
-		trunk.LineTo(f32.Pt(cx-s*0.12, cy+s*0.20))
-		paint.FillShape(gtx.Ops, col, clip.Stroke{Path: trunk.End(), Width: lw}.Op())
-		var branch clip.Path
-		branch.Begin(gtx.Ops)
-		branch.MoveTo(f32.Pt(cx-s*0.12, cy+s*0.08))
-		branch.CubeTo(f32.Pt(cx+s*0.06, cy+s*0.08), f32.Pt(cx+s*0.18, cy+s*0.02), f32.Pt(cx+s*0.18, cy-s*0.14))
-		paint.FillShape(gtx.Ops, col, clip.Stroke{Path: branch.End(), Width: lw}.Op())
-		r := s * 0.06
-		for _, p := range []f32.Point{
-			{X: cx - s*0.12, Y: cy - s*0.20},
-			{X: cx - s*0.12, Y: cy + s*0.20},
-			{X: cx + s*0.18, Y: cy - s*0.16},
-		} {
-			fillEllipsePx(gtx, p.X, p.Y, r, r, a.ui.Surface3)
-			fillEllipsePx(gtx, p.X, p.Y, r*0.66, r*0.66, col)
-		}
-	default:
-		fillEllipsePx(gtx, cx, cy, s*0.05, s*0.05, col)
+		return D{Size: image.Pt(size, size)}
 	}
+	id := icoInfo
+	switch kind {
+	case "check":
+		id = icoCheckCircle
+	case "search":
+		id = icoSearch
+	case "folder":
+		id = icoFolderOpen
+	case "git":
+		id = icoGit
+	case "alert":
+		id = icoAlert
+	case "debug":
+		id = icoDebug
+	case "terminal":
+		id = icoTerminal
+	case "files":
+		id = icoFiles
+	}
+	s := gtx.Dp(unit.Dp(float32(d) * 0.46))
+	off := op.Offset(image.Pt((size-s)/2, (size-s)/2)).Push(gtx.Ops)
+	a.drawIcon(gtx, id, image.Pt(s, s), a.ui.Accent)
+	off.Pop()
 	return D{Size: image.Pt(size, size)}
 }
