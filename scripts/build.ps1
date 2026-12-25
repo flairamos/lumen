@@ -49,7 +49,7 @@ if ($needResources) {
     }
     Write-Host "==> regenerating icon resources with go-winres"
     & $winres simply --arch amd64,arm64 --manifest none --icon internal/app/assets/icon.ico `
-        --product-name Lumen --product-version 1.1.0 --file-version 1.1.0 `
+        --product-name Lumen --product-version 1.0.0 --file-version 1.0.0 `
         --file-description "Lumen - Go IDE" --copyright "Copyright 2026 Lumen"
     if ($LASTEXITCODE -ne 0) {
         throw "go-winres failed with exit code $LASTEXITCODE"

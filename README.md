@@ -236,7 +236,7 @@ $env:LUMEN_DEBUG_LIVE = "1"; go test ./internal/app -run TestDebugControllerLive
 ```powershell
 go install github.com/tc-hib/go-winres@latest
 go-winres simply --arch amd64,arm64 --manifest none --icon internal/app/assets/icon.ico `
-  --product-name Lumen --product-version 1.1.0 --file-version 1.1.0 `
+  --product-name Lumen --product-version 1.0.0 --file-version 1.0.0 `
   --file-description "Lumen - Go IDE" --copyright "Copyright 2026 Lumen"
 go build -trimpath -ldflags "-H windowsgui" -o lumen.exe .
 ```

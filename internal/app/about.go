@@ -9,7 +9,7 @@ import (
 )
 
 const (
-	lumenVersion = "1.1.0"
+	lumenVersion = "1.0.0"
 	lumenRepoURL = "https://github.com/flairamos/lumen"
 )
 

@@ -1,4 +1,4 @@
-# Lumen v1.1.0 — Go IDE 稳定版
+# Lumen v1.0.0 — Go IDE 稳定版
 
 Lumen 是一个纯 Go + Gio 实现的 Windows 桌面 Go IDE：VSCode 式工作台、gopls LSP、
 Delve 图形化调试、ConPTY 真终端、Git 三栏合并编辑器和 Go 工具链集成。
@@ -9,7 +9,7 @@ Delve 图形化调试、ConPTY 真终端、Git 三栏合并编辑器和 Go 工�
 
 | 资产 | 说明 |
 |---|---|
-| `Lumen-1.1.0-windows-amd64.zip` | 推荐；解压后直接运行 `Lumen.exe` |
+| `Lumen-1.0.0-windows-amd64.zip` | 推荐；解压后直接运行 `Lumen.exe` |
 | `Lumen.exe` | 单文件便携版 |
 | `SHA256SUMS.txt` | 校验值 |
 
@@ -58,7 +58,7 @@ Delve 图形化调试、ConPTY 真终端、Git 三栏合并编辑器和 Go 工�
 
 ## 安装与首次运行
 
-1. 下载并解压 `Lumen-1.1.0-windows-amd64.zip`。
+1. 下载并解压 `Lumen-1.0.0-windows-amd64.zip`。
 2. 运行 `Lumen.exe`，选择工作区文件夹。
 3. 可选：在「设置 → 工具」中检测或安装 gopls、dlv、staticcheck、rg。
 
@@ -74,8 +74,8 @@ Windows SmartScreen 可能提示“未知发布者”，这是因为本版本未
 ## SHA-256
 
 ```text
-10f100a0ce0c1daae74c4c479d61916e42ce900c94229ddae3ba6f411544ef5d  Lumen-1.1.0-windows-amd64.zip
-72582c9852d68d4e76cd7d5202d0f708a3e21d8e2e0c4c47a852430a12c4caca  Lumen.exe
+13e75dafc23b5a99b4a86b5b2fbd13dd5a3e059241194d5f13c6ddf41cfa924f  Lumen-1.0.0-windows-amd64.zip
+75169c36cd0ddbba0d020497a5263836fb981be33ea0d871794a3b97b66dac05  Lumen.exe
 ```
 
 ## 反馈
